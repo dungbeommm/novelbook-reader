@@ -1,6 +1,6 @@
 <!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Thư viện truyện — NovelBook</title>
+<title>Thư viện truyện — NovelBook</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;700&family=Noto+Serif:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/app.css"></head><body>
 <header><a class="logo" href="index.html">📖 NovelBook</a>
 <input id="q" placeholder="Tìm truyện, tác giả…" oninput="draw()">
@@ -11,7 +11,7 @@
 <button class="btn" onclick="setSort('chapters')">Nhiều chương</button>
 <span id="count" style="color:var(--muted);align-self:center"></span></div>
 <div class="grid" id="grid"></div>
-<script>var STORIES = [{"slug": "hai-tac-tren-thuyen-mu-rom-nha-huan-luyen", "title": "Hải Tặc: Trên Thuyền Mũ Rơm Nhà Huấn Luyện", "author": "Qidian", "status": "", "total": 561, "cover": "covers/hai-tac-tren-thuyen-mu-rom-nha-huan-luyen.jpg"}, {"slug": "ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta", "title": "Kẻ Nào Tháo Nút Đăng Xuất Game Tiên Hiệp Của Ta?", "author": "Cauvong", "status": "", "total": 624, "cover": "covers/ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta.jpg"}, {"slug": "di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat", "title": "Đi Biển Bắt Hải Sản Bắt Đầu Một Thanh Cát Xúc Nhận Thầu Toàn Bộ Bãi Cát", "author": "", "status": "", "total": 1523, "cover": "covers/di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat.jpg"}]; var sortMode='recent';
+<script>var STORIES = [{"slug": "hai-tac-tren-thuyen-mu-rom-nha-huan-luyen", "title": "Hải Tặc: Trên Thuyền Mũ Rơm Nhà Huấn Luyện", "author": "Qidian", "status": "", "total": 561, "cover": "covers/hai-tac-tren-thuyen-mu-rom-nha-huan-luyen.jpg"}, {"slug": "ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta", "title": "Kẻ Nào Tháo Nút Đăng Xuất Game Tiên Hiệp Của Ta?", "author": "Cauvong", "status": "", "total": 624, "cover": "covers/ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta.jpg"}, {"slug": "di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat", "title": "Đi Biển Bắt Hải Sản: Bắt Đầu Một Thanh Cát Xúc Nhận Thầu Toàn Bộ Bãi Cát", "author": "Qidian", "status": "", "total": 1876, "cover": "covers/di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat.jpg"}]; var sortMode='recent';
 function setSort(m){sortMode=m;draw();}
 function draw(){
   var q=(document.getElementById('q').value||'').toLowerCase();
