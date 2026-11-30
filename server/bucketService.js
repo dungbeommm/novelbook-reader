@@ -6,20 +6,24 @@ import {
   detectLanguage,
   encodeBucketPath,
   mapWithConcurrency,
+  normalizeBucketId,
   parseChapterFromFilename,
   parseLinkNext,
   slugify,
   stripVietnameseAccents,
 } from "./utils.js";
 
-const DEFAULT_BUCKET_ID = process.env.HF_BUCKET_ID || "uri410/NovelBook_KhoTruyen";
+const DEFAULT_BUCKET_ID = normalizeBucketId(
+  process.env.HF_BUCKET_ID,
+  "uri410/NovelBook_KhoTruyen"
+);
 const HF_TOKEN = process.env.HF_TOKEN || "";
 const CACHE_DIR = path.resolve(process.cwd(), ".cache");
 const CATALOG_CACHE_FILE = path.join(CACHE_DIR, "catalog.json");
 const COVERS_CACHE_DIR = path.join(CACHE_DIR, "covers");
 const CHAPTERS_CACHE_DIR = path.join(CACHE_DIR, "chapters");
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS || 5 * 60 * 1000);
-const SYNC_CONCURRENCY = Number(process.env.SYNC_CONCURRENCY || 14);
+const SYNC_CONCURRENCY = Number(process.env.SYNC_CONCURRENCY || 24);
 const MEMORY_CHAPTER_LIMIT = 300;
 
 function hfHeaders(extra = {}) {
@@ -49,12 +53,13 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
 
 export class BucketService {
   constructor(bucketId = DEFAULT_BUCKET_ID) {
-    this.bucketId = bucketId;
-    this.apiBase = `https://huggingface.co/api/buckets/${bucketId}`;
-    this.resolveBase = `https://huggingface.co/buckets/${bucketId}/resolve`;
+    this.bucketId = normalizeBucketId(bucketId, DEFAULT_BUCKET_ID);
+    this.apiBase = `https://huggingface.co/api/buckets/${this.bucketId}`;
+    this.resolveBase = `https://huggingface.co/buckets/${this.bucketId}/resolve`;
 
     this.novels = [];
     this.bySlug = new Map();
+    this.byFolder = new Map();
     this.chaptersBySlug = new Map();
     this.bucketMeta = null;
 
@@ -115,17 +120,23 @@ export class BucketService {
     this.lastSyncedAt = parsed.lastSyncedAt || null;
     const novels = [];
     const bySlug = new Map();
+    const byFolder = new Map();
     const chaptersBySlug = new Map();
 
     for (const item of parsed.novels || []) {
       const { chapters, ...summary } = item;
+      const chapterList = Array.isArray(chapters) ? chapters : [];
       novels.push(summary);
       bySlug.set(summary.slug, summary);
-      chaptersBySlug.set(summary.slug, Array.isArray(chapters) ? chapters : []);
+      if (summary.folder) {
+        byFolder.set(summary.folder, { ...summary, chapters: chapterList });
+      }
+      chaptersBySlug.set(summary.slug, chapterList);
     }
 
     this.novels = novels;
     this.bySlug = bySlug;
+    this.byFolder = byFolder;
     this.chaptersBySlug = chaptersBySlug;
   }
 
@@ -211,8 +222,8 @@ export class BucketService {
           }))
         : [];
 
-      if (info.cover && info.cover.trim().length > 0) {
-        hasCover = true;
+      if (typeof info.cover === "string") {
+        hasCover = info.cover.trim().length > 0;
       } else {
         hasCover = await this.checkCoverExists(folder);
       }
@@ -262,6 +273,26 @@ export class BucketService {
     };
   }
 
+  buildCanonicalRecords(rawRecords) {
+    const validRecords = rawRecords.filter(Boolean).map((rec) => ({ ...rec }));
+    // Deterministic ordering before assigning unique slugs
+    validRecords.sort((a, b) => {
+      const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
+      const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
+      if (tB !== tA) return tB - tA;
+      return a.title.localeCompare(b.title, "vi");
+    });
+
+    const usedSlugs = new Map();
+    for (const rec of validRecords) {
+      const baseSlug = slugify(rec.title || rec.folder);
+      const count = (usedSlugs.get(baseSlug) || 0) + 1;
+      usedSlugs.set(baseSlug, count);
+      rec.slug = count === 1 ? baseSlug : `${baseSlug}-${count}`;
+    }
+    return validRecords;
+  }
+
   async syncCatalog(force = false) {
     if (this.syncPromise) {
       if (!force) return this.syncPromise;
@@ -280,19 +311,65 @@ export class BucketService {
           this.fetchTreePaginated(""),
         ]);
 
-        const storyDirs = rootItems.filter(
-          (item) =>
-            item.type === "directory" &&
-            !item.path.startsWith("_") &&
-            !item.path.startsWith(".")
-        );
+        this.bucketMeta = bucketMeta;
+
+        const storyDirs = rootItems
+          .filter(
+            (item) =>
+              item.type === "directory" &&
+              !item.path.startsWith("_") &&
+              !item.path.startsWith(".")
+          )
+          .sort((a, b) => {
+            const tA = a.uploadedAt ? Date.parse(a.uploadedAt) : 0;
+            const tB = b.uploadedAt ? Date.parse(b.uploadedAt) : 0;
+            return tB - tA;
+          });
+
+        const existingByFolder = new Map(this.byFolder);
+        const collected = [];
+        const publishMilestones = new Set([60, 250, 750, 1800, 3200]);
+        let fetchedCount = 0;
 
         const records = await mapWithConcurrency(
           storyDirs,
           SYNC_CONCURRENCY,
           async (dir) => {
+            const cached = existingByFolder.get(dir.path);
+            if (
+              cached &&
+              cached.updatedAt &&
+              dir.uploadedAt &&
+              cached.updatedAt === dir.uploadedAt &&
+              cached.chapterCount > 0
+            ) {
+              collected.push(cached);
+              return cached;
+            }
+
             try {
-              return await this.fetchNovelRecord(dir);
+              const rec = await this.fetchNovelRecord(dir);
+              fetchedCount++;
+              collected.push(rec);
+
+              // Progressively publish during large cold sync so UI loads in seconds
+              if (
+                existingByFolder.size === 0 &&
+                publishMilestones.has(collected.length)
+              ) {
+                const snapshot = this.buildCanonicalRecords(collected);
+                this.lastSyncedAt = new Date().toISOString();
+                this.applyCatalogData({
+                  bucketMeta: this.bucketMeta,
+                  lastSyncedAt: this.lastSyncedAt,
+                  novels: snapshot,
+                });
+                if (collected.length >= 250) {
+                  this.saveCatalogToDisk(snapshot).catch(() => {});
+                }
+              }
+
+              return rec;
             } catch (err) {
               console.warn(
                 `[BucketService] Failed to index "${dir.path}":`,
@@ -303,23 +380,7 @@ export class BucketService {
           }
         );
 
-        const validRecords = records.filter(Boolean);
-        // Assign deterministic unique slugs
-        const usedSlugs = new Map();
-        for (const rec of validRecords) {
-          const baseSlug = slugify(rec.title || rec.folder);
-          const count = (usedSlugs.get(baseSlug) || 0) + 1;
-          usedSlugs.set(baseSlug, count);
-          rec.slug = count === 1 ? baseSlug : `${baseSlug}-${count}`;
-        }
-
-        // Default sort: recently updated first, then Vietnamese titles with covers
-        validRecords.sort((a, b) => {
-          const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
-          const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
-          if (tB !== tA) return tB - tA;
-          return a.title.localeCompare(b.title, "vi");
-        });
+        const validRecords = this.buildCanonicalRecords(records);
 
         this.bucketMeta = bucketMeta;
         this.lastSyncedAt = new Date().toISOString();
@@ -331,12 +392,13 @@ export class BucketService {
 
         await this.saveCatalogToDisk(validRecords);
         console.log(
-          `[BucketService] Synced ${validRecords.length} novels in ${
+          `[BucketService] Synced ${validRecords.length} novels (${fetchedCount} fetched) in ${
             Date.now() - started
           }ms`
         );
         return {
           novelCount: validRecords.length,
+          fetchedCount,
           durationMs: Date.now() - started,
         };
       } catch (err) {

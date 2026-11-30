@@ -24,6 +24,10 @@ import type {
   ReaderTheme,
   ReaderWidth,
 } from "../types";
+import {
+  computeChapterChunkLabels,
+  formatChapterLabel,
+} from "../utils/format";
 
 interface ReaderViewProps {
   slug: string;
@@ -57,13 +61,13 @@ const THEME_STYLES: Record<
 > = {
   white: {
     label: "Giấy Trắng",
-    bg: "#FFFFFF",
-    surface: "#F8FAFC",
-    text: "#0F172A",
-    muted: "#64748B",
-    border: "#E2E8F0",
+    bg: "#FBFBF9",
+    surface: "#F3F2EE",
+    text: "#1C1917",
+    muted: "#78716C",
+    border: "#E7E5E4",
     swatch: "#FFFFFF",
-    accent: "#2563EB",
+    accent: "#C84316",
   },
   sepia: {
     label: "Giấy Ngà",
@@ -73,7 +77,7 @@ const THEME_STYLES: Record<
     muted: "#7B6851",
     border: "#DED0B2",
     swatch: "#F4ECD8",
-    accent: "#9C3621",
+    accent: "#A83817",
   },
   sage: {
     label: "Xanh Dịu Mắt",
@@ -87,13 +91,13 @@ const THEME_STYLES: Record<
   },
   night: {
     label: "Ban Đêm",
-    bg: "#131316",
-    surface: "#1D1D22",
+    bg: "#121215",
+    surface: "#1B1B20",
     text: "#D6D3CD",
     muted: "#8C8982",
-    border: "#2C2C34",
+    border: "#2A2A32",
     swatch: "#18181C",
-    accent: "#3B82F6",
+    accent: "#EB5E28",
   },
 };
 
@@ -116,6 +120,8 @@ const SPACING_CLASS = {
   relaxed: "space-y-6",
 };
 
+const TOC_CHUNK_SIZE = 50;
+
 export function ReaderView({
   slug,
   chapterIndex,
@@ -136,11 +142,31 @@ export function ReaderView({
   const [zenMode, setZenMode] = useState(false);
   const [tocDetail, setTocDetail] = useState<NovelDetail | null>(null);
   const [tocSearch, setTocSearch] = useState("");
+  const [tocChunkIndex, setTocChunkIndex] = useState(0);
+  const [canScrollTocChunksLeft, setCanScrollTocChunksLeft] = useState(false);
+  const [canScrollTocChunksRight, setCanScrollTocChunksRight] = useState(false);
   const [scrollPct, setScrollPct] = useState(0);
 
   const progressTimerRef = useRef<number | null>(null);
+  const tocChunkStripRef = useRef<HTMLDivElement | null>(null);
+  const tocActiveChunkRef = useRef<HTMLButtonElement | null>(null);
   const theme = THEME_STYLES[settings.theme] || THEME_STYLES.sepia;
   const spacingKey = settings.paragraphSpacing || "normal";
+
+  const updateTocChunkScrollState = () => {
+    const el = tocChunkStripRef.current;
+    if (!el) return;
+    const { scrollLeft, scrollWidth, clientWidth } = el;
+    setCanScrollTocChunksLeft(scrollLeft > 4);
+    setCanScrollTocChunksRight(scrollLeft + clientWidth < scrollWidth - 4);
+  };
+
+  const scrollTocChunksBy = (direction: -1 | 1) => {
+    const el = tocChunkStripRef.current;
+    if (!el) return;
+    const step = Math.max(160, Math.round(el.clientWidth * 0.65));
+    el.scrollBy({ left: direction * step, behavior: "smooth" });
+  };
 
   useEffect(() => {
     let active = true;
@@ -261,6 +287,50 @@ export function ReaderView({
     );
   }, [tocDetail, tocSearch]);
 
+  const tocChunkLabels = useMemo(
+    () => computeChapterChunkLabels(filteredTocChapters, TOC_CHUNK_SIZE),
+    [filteredTocChapters]
+  );
+
+  const totalTocChunks = tocChunkLabels.length;
+  const safeTocChunk = Math.max(0, Math.min(tocChunkIndex, totalTocChunks - 1));
+  const visibleTocChapters = filteredTocChapters.slice(
+    safeTocChunk * TOC_CHUNK_SIZE,
+    (safeTocChunk + 1) * TOC_CHUNK_SIZE
+  );
+
+  useEffect(() => {
+    if (!showToc || !tocDetail || tocSearch.trim()) return;
+    const pos = tocDetail.chapters.findIndex((c) => c.index === chapterIndex);
+    if (pos >= 0) {
+      setTocChunkIndex(Math.floor(pos / TOC_CHUNK_SIZE));
+    }
+  }, [showToc, tocDetail, chapterIndex, tocSearch]);
+
+  useEffect(() => {
+    if (!showToc) return;
+    const el = tocChunkStripRef.current;
+    const ro =
+      typeof ResizeObserver !== "undefined" && el
+        ? new ResizeObserver(updateTocChunkScrollState)
+        : null;
+    if (el && ro) ro.observe(el);
+    const timer = window.setTimeout(() => {
+      tocActiveChunkRef.current?.scrollIntoView({
+        behavior: "smooth",
+        inline: "nearest",
+        block: "nearest",
+      });
+      updateTocChunkScrollState();
+    }, 60);
+    window.addEventListener("resize", updateTocChunkScrollState);
+    return () => {
+      window.clearTimeout(timer);
+      ro?.disconnect();
+      window.removeEventListener("resize", updateTocChunkScrollState);
+    };
+  }, [showToc, tocChunkLabels.length, safeTocChunk]);
+
   const readingMinutes = data
     ? Math.max(1, Math.round(data.chapter.wordCount / 260))
     : 1;
@@ -277,11 +347,14 @@ export function ReaderView({
       className="min-h-screen transition-colors duration-200 pb-20 sm:pb-12"
       style={{ backgroundColor: theme.bg, color: theme.text }}
     >
-      {/* Top 2px scroll progress bar */}
+      {/* Top 2px compositor-only scroll progress bar */}
       <div className="fixed top-0 left-0 right-0 z-50 h-0.5 bg-transparent">
         <div
-          className="h-full transition-[width] duration-150"
-          style={{ width: `${scrollPct}%`, backgroundColor: theme.accent }}
+          className="h-full w-full origin-left transition-transform duration-150"
+          style={{
+            transform: `scaleX(${scrollPct / 100})`,
+            backgroundColor: theme.accent,
+          }}
         />
       </div>
 
@@ -402,7 +475,7 @@ export function ReaderView({
       {/* Reader Settings Popover */}
       {showSettings && !zenMode && (
         <div
-          className="fixed right-4 top-14 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border p-4 shadow-2xl sm:right-8"
+          className="animate-popover-in fixed right-4 top-14 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border p-4 shadow-2xl sm:right-8"
           style={{
             backgroundColor: theme.surface,
             borderColor: theme.border,
@@ -672,13 +745,13 @@ export function ReaderView({
 
       {/* Slide-over TOC Drawer */}
       {showToc && (
-        <div className="fixed inset-0 z-50 flex justify-end">
+        <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="Mục lục chương">
           <div
-            className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+            className="animate-fade-in fixed inset-0 bg-black/45 backdrop-blur-[2px]"
             onClick={() => setShowToc(false)}
           />
           <aside
-            className="relative z-10 flex h-full w-full max-w-sm flex-col border-l shadow-2xl"
+            className="animate-drawer-in relative z-10 flex h-full w-full max-w-sm flex-col border-l shadow-2xl"
             style={{
               backgroundColor: theme.bg,
               borderColor: theme.border,
@@ -699,7 +772,7 @@ export function ReaderView({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="border-b p-3" style={{ borderColor: theme.border }}>
+            <div className="border-b p-3 space-y-2.5" style={{ borderColor: theme.border }}>
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
@@ -708,16 +781,118 @@ export function ReaderView({
                 <input
                   type="text"
                   value={tocSearch}
-                  onChange={(e) => setTocSearch(e.target.value)}
+                  onChange={(e) => {
+                    setTocSearch(e.target.value);
+                    setTocChunkIndex(0);
+                  }}
                   placeholder="Tìm số hoặc tên chương..."
-                  className="w-full rounded-lg border py-1.5 pl-8 pr-3 text-xs focus:outline-none"
+                  className="w-full rounded-lg border py-1.5 pl-8 pr-7 text-xs focus:outline-none"
                   style={{
                     backgroundColor: theme.surface,
                     borderColor: theme.border,
                     color: theme.text,
                   }}
                 />
+                {tocSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTocSearch("");
+                      setTocChunkIndex(0);
+                    }}
+                    aria-label="Xóa tìm kiếm"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 opacity-60 hover:opacity-100"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
+
+              {totalTocChunks > 1 && (
+                <div className="relative flex items-center">
+                  <div
+                    aria-hidden={!canScrollTocChunksLeft}
+                    className={`pointer-events-none absolute inset-y-0 left-0 z-10 flex w-9 items-center transition-opacity duration-200 ${
+                      canScrollTocChunksLeft ? "opacity-100" : "opacity-0"
+                    }`}
+                    style={{
+                      background: `linear-gradient(to right, ${theme.bg} 35%, transparent 100%)`,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => scrollTocChunksBy(-1)}
+                      tabIndex={canScrollTocChunksLeft ? 0 : -1}
+                      aria-label="Cuộn nhóm chương sang trái"
+                      className={`group inline-flex h-7 w-5 items-center justify-start opacity-65 transition-opacity hover:opacity-100 active:scale-90 ${
+                        canScrollTocChunksLeft
+                          ? "pointer-events-auto"
+                          : "pointer-events-none"
+                      }`}
+                      style={{ color: theme.text }}
+                    >
+                      <ChevronLeft
+                        className="h-4 w-4 transition-transform duration-150 group-hover:-translate-x-0.5"
+                        strokeWidth={1.85}
+                      />
+                    </button>
+                  </div>
+
+                  <div
+                    ref={tocChunkStripRef}
+                    onScroll={updateTocChunkScrollState}
+                    className="flex w-full items-center gap-1.5 overflow-x-auto scroll-smooth pr-6"
+                  >
+                    {tocChunkLabels.map((lbl, idx) => {
+                      const active = safeTocChunk === idx;
+                      return (
+                        <button
+                          key={`${lbl}-${idx}`}
+                          ref={active ? tocActiveChunkRef : null}
+                          type="button"
+                          onClick={() => setTocChunkIndex(idx)}
+                          className="shrink-0 rounded-full border px-3 py-1 text-[12px] font-medium tabular-nums transition-all duration-150 active:scale-95 whitespace-nowrap"
+                          style={{
+                            backgroundColor: active ? theme.accent : "transparent",
+                            borderColor: active ? theme.accent : theme.border,
+                            color: active ? "#FFFFFF" : theme.muted,
+                          }}
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div
+                    aria-hidden={!canScrollTocChunksRight}
+                    className={`pointer-events-none absolute inset-y-0 right-0 z-10 flex w-9 items-center justify-end transition-opacity duration-200 ${
+                      canScrollTocChunksRight ? "opacity-100" : "opacity-0"
+                    }`}
+                    style={{
+                      background: `linear-gradient(to left, ${theme.bg} 35%, transparent 100%)`,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => scrollTocChunksBy(1)}
+                      tabIndex={canScrollTocChunksRight ? 0 : -1}
+                      aria-label="Cuộn nhóm chương sang phải"
+                      className={`group inline-flex h-7 w-5 items-center justify-end opacity-65 transition-opacity hover:opacity-100 active:scale-90 ${
+                        canScrollTocChunksRight
+                          ? "pointer-events-auto"
+                          : "pointer-events-none"
+                      }`}
+                      style={{ color: theme.text }}
+                    >
+                      <ChevronRight
+                        className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5"
+                        strokeWidth={1.85}
+                      />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {!tocDetail ? (
@@ -727,8 +902,15 @@ export function ReaderView({
                 >
                   Đang tải mục lục...
                 </p>
+              ) : visibleTocChapters.length === 0 ? (
+                <p
+                  className="py-8 text-center text-xs"
+                  style={{ color: theme.muted }}
+                >
+                  Không tìm thấy chương phù hợp.
+                </p>
               ) : (
-                filteredTocChapters.slice(0, 500).map((ch) => {
+                visibleTocChapters.map((ch) => {
                   const active = ch.index === chapterIndex;
                   return (
                     <button
@@ -750,14 +932,6 @@ export function ReaderView({
                     </button>
                   );
                 })
-              )}
-              {filteredTocChapters.length > 500 && (
-                <p
-                  className="py-3 text-center text-[11px]"
-                  style={{ color: theme.muted }}
-                >
-                  Đang hiển thị 500 kết quả đầu — nhập số chương để lọc nhanh hơn.
-                </p>
               )}
             </div>
           </aside>
@@ -799,20 +973,20 @@ export function ReaderView({
             </button>
           </div>
         ) : (
-          <article>
+          <article key={`${slug}-${data.chapter.index}`} className="animate-page-enter">
             {/* Chapter Header */}
             <header
               className="mb-8 border-b pb-6 text-center"
               style={{ borderColor: theme.border }}
             >
               <p
-                className="text-xs font-semibold uppercase tracking-widest"
+                className="text-xs font-semibold tracking-wide"
                 style={{ color: theme.muted }}
               >
                 {data.novel.title}
               </p>
-              <h1 className="mt-2 font-serif-lora text-2xl font-bold leading-snug sm:text-3xl">
-                {data.chapter.title}
+              <h1 className="mt-2 font-serif-lora text-2xl font-bold leading-snug text-balance sm:text-3xl">
+                {formatChapterLabel(data.chapter)}
               </h1>
               <div
                 className="mt-3 flex flex-wrap items-center justify-center gap-2.5 text-xs"
@@ -1022,7 +1196,7 @@ function NavButton({
     <button
       disabled={disabled}
       onClick={onClick}
-      className="inline-flex items-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold transition disabled:opacity-35"
+      className="inline-flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-semibold transition-all duration-150 active:scale-95 disabled:opacity-35"
       style={{
         backgroundColor: primary ? theme.accent : theme.surface,
         color: primary ? "#FFFFFF" : theme.text,

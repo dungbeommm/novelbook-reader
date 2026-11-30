@@ -1,0 +1,5 @@
+{
+  "name": "NovelBook — Kho Truyện Trực Tuyến",
+  "description": "Web đọc truyện trực tiếp kết nối kho lưu trữ Hugging Face Storage Bucket với tìm kiếm không dấu, tủ truyện cá nhân và trình đọc tùy chỉnh.",
+  "requestFramePermissions": []
+}

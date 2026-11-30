@@ -1,5 +1,5 @@
-import { Bookmark, Clock, Trash2, X, BookOpen } from "lucide-react";
-import { useState } from "react";
+import { Bookmark, BookOpen, Clock, Trash2, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { LibraryState, NovelSummary } from "../types";
 import { BookCover } from "./BookCover";
 
@@ -27,32 +27,41 @@ export function ShelfDrawer({
   const [tab, setTab] = useState<"history" | "bookmarks">("history");
   const isDark = uiTheme === "dark";
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
-  const accentText = isDark ? "text-[#FF7D54]" : "text-[#2563EB]";
-  const accentBorder = isDark ? "border-[#F06436]" : "border-[#2563EB]";
+  const accentText = isDark ? "text-[#FF7D50]" : "text-[#C84316]";
+  const accentBorder = isDark ? "border-[#EB5E28]" : "border-[#C84316]";
   const accentBg = isDark
-    ? "bg-[#F06436] hover:bg-[#DC5528]"
-    : "bg-[#2563EB] hover:bg-[#1D4ED8]";
+    ? "bg-[#EB5E28] hover:bg-[#D44E1B]"
+    : "bg-[#C84316] hover:bg-[#AE3710]";
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="Tủ truyện cá nhân">
       <div
-        className="fixed inset-0 bg-black/55 backdrop-blur-[2px]"
+        className="animate-fade-in fixed inset-0 bg-black/45 backdrop-blur-[2px]"
         onClick={onClose}
       />
       <aside
-        className={`relative z-10 flex h-full w-full max-w-md flex-col border-l shadow-2xl ${
+        className={`animate-drawer-in relative z-10 flex h-full w-full max-w-md flex-col border-l shadow-2xl ${
           isDark
             ? "border-white/10 bg-[#121215] text-zinc-100"
-            : "border-slate-200 bg-[#F8FAFC] text-slate-900"
+            : "border-stone-200 bg-[#FBFBF9] text-stone-900"
         }`}
       >
         <div
           className={`flex items-center justify-between border-b px-5 py-4 ${
             isDark
-              ? "border-white/8 bg-[#17171A]"
-              : "border-slate-200 bg-white"
+              ? "border-white/8 bg-[#17171B]"
+              : "border-stone-200/80 bg-white"
           }`}
         >
           <div className="flex items-center gap-2.5">
@@ -61,10 +70,10 @@ export function ShelfDrawer({
           </div>
           <button
             onClick={onClose}
-            className={`rounded-lg p-1.5 ${
+            className={`rounded-full p-1.5 transition-colors ${
               isDark
                 ? "text-zinc-400 hover:bg-white/8 hover:text-white"
-                : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                : "text-stone-500 hover:bg-stone-100 hover:text-stone-900"
             }`}
             aria-label="Đóng tủ truyện"
           >
@@ -75,8 +84,8 @@ export function ShelfDrawer({
         <div
           className={`grid grid-cols-2 border-b px-5 ${
             isDark
-              ? "border-white/8 bg-[#17171A]"
-              : "border-slate-200 bg-white"
+              ? "border-white/8 bg-[#17171B]"
+              : "border-stone-200/80 bg-white"
           }`}
         >
           <button
@@ -86,11 +95,11 @@ export function ShelfDrawer({
                 ? `${accentBorder} ${accentText}`
                 : isDark
                 ? "border-transparent text-zinc-400 hover:text-white"
-                : "border-transparent text-slate-500 hover:text-slate-900"
+                : "border-transparent text-stone-500 hover:text-stone-900"
             }`}
           >
             <Clock className="h-4 w-4" />
-            Lịch sử ({library.history.length})
+            <span className="tabular-nums">Lịch sử ({library.history.length})</span>
           </button>
           <button
             onClick={() => setTab("bookmarks")}
@@ -99,20 +108,20 @@ export function ShelfDrawer({
                 ? `${accentBorder} ${accentText}`
                 : isDark
                 ? "border-transparent text-zinc-400 hover:text-white"
-                : "border-transparent text-slate-500 hover:text-slate-900"
+                : "border-transparent text-stone-500 hover:text-stone-900"
             }`}
           >
             <Bookmark className="h-4 w-4" />
-            Đã lưu ({library.bookmarkedNovels.length})
+            <span className="tabular-nums">Đã lưu ({library.bookmarkedNovels.length})</span>
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        <div key={tab} className="animate-fade-in flex-1 overflow-y-auto p-4 space-y-3">
           {tab === "history" ? (
             library.history.length === 0 ? (
               <EmptyShelf
                 isDark={isDark}
-                icon={<Clock className="h-8 w-8 opacity-50" />}
+                icon={<Clock className="h-8 w-8 opacity-45" />}
                 title="Chưa có lịch sử đọc"
                 desc="Chọn một bộ truyện bất kỳ để bắt đầu đọc, tiến độ sẽ được lưu tự động."
               />
@@ -120,10 +129,10 @@ export function ShelfDrawer({
               library.history.map((item) => (
                 <div
                   key={item.slug}
-                  className={`group flex gap-3.5 rounded-xl border p-3 transition ${
+                  className={`group flex gap-3.5 rounded-2xl border p-3 transition-all duration-200 ${
                     isDark
-                      ? "border-white/8 bg-[#17171A] hover:border-white/15"
-                      : "border-slate-200 bg-white shadow-2xs hover:border-blue-200"
+                      ? "border-white/8 bg-[#17171B] hover:border-white/15"
+                      : "border-stone-200/85 bg-white hover:border-[#E8BCAA]"
                   }`}
                 >
                   <button
@@ -133,7 +142,7 @@ export function ShelfDrawer({
                     }}
                     className="w-14 shrink-0"
                   >
-                    <BookCover novel={item.novel} size="sm" />
+                    <BookCover novel={item.novel} size="xs" zoomOnHover />
                   </button>
                   <div className="min-w-0 flex-1">
                     <button
@@ -141,35 +150,36 @@ export function ShelfDrawer({
                         onClose();
                         onOpenNovel(item.slug);
                       }}
-                      className={`text-left text-sm font-bold line-clamp-1 ${
+                      className={`text-left text-sm font-bold line-clamp-1 transition-colors ${
                         isDark
-                          ? "text-zinc-100 hover:text-[#FF7D54]"
-                          : "text-slate-900 hover:text-[#2563EB]"
+                          ? "text-zinc-100 hover:text-[#FF7D50]"
+                          : "text-stone-900 hover:text-[#C84316]"
                       }`}
                     >
                       {item.novel.title}
                     </button>
                     <p
                       className={`mt-0.5 text-xs line-clamp-1 ${
-                        isDark ? "text-zinc-400" : "text-slate-500"
+                        isDark ? "text-zinc-400" : "text-stone-500"
                       }`}
                     >
                       {item.chapterTitle}
                     </p>
-                    <div className="mt-2 flex items-center gap-2">
+                    <div className="mt-2.5 flex items-center gap-2">
                       <button
                         onClick={() => {
                           onClose();
                           onReadChapter(item.slug, item.chapterIndex);
                         }}
-                        className={`rounded-full px-3 py-1 text-xs font-semibold text-white ${accentBg}`}
+                        className={`rounded-full px-3.5 py-1 text-xs font-semibold text-white transition active:scale-95 ${accentBg}`}
                       >
                         Đọc tiếp Ch.{item.chapterIndex}
                       </button>
                       <button
                         onClick={() => onRemoveHistory(item.slug)}
-                        className="ml-auto rounded p-1 opacity-55 hover:text-red-500 hover:opacity-100"
+                        className="ml-auto rounded-full p-1.5 opacity-55 transition hover:bg-red-500/10 hover:text-red-500 hover:opacity-100"
                         title="Xóa khỏi lịch sử"
+                        aria-label={`Xóa ${item.novel.title} khỏi lịch sử`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -181,18 +191,18 @@ export function ShelfDrawer({
           ) : library.bookmarkedNovels.length === 0 ? (
             <EmptyShelf
               isDark={isDark}
-              icon={<Bookmark className="h-8 w-8 opacity-50" />}
+              icon={<Bookmark className="h-8 w-8 opacity-45" />}
               title="Tủ truyện trống"
-              desc="Nhấn biểu tượng lưu truyện để giữ những đầu truyện bạn yêu thích tại đây."
+              desc="Nhấn nút Thêm vào tủ để lưu những đầu truyện yêu thích tại đây."
             />
           ) : (
             library.bookmarkedNovels.map((novel: NovelSummary) => (
               <div
                 key={novel.slug}
-                className={`flex gap-3.5 rounded-xl border p-3 transition ${
+                className={`group flex gap-3.5 rounded-2xl border p-3 transition-all duration-200 ${
                   isDark
-                    ? "border-white/8 bg-[#17171A] hover:border-white/15"
-                    : "border-slate-200 bg-white shadow-2xs hover:border-blue-200"
+                    ? "border-white/8 bg-[#17171B] hover:border-white/15"
+                    : "border-stone-200/85 bg-white hover:border-[#E8BCAA]"
                 }`}
               >
                 <button
@@ -202,7 +212,7 @@ export function ShelfDrawer({
                   }}
                   className="w-14 shrink-0"
                 >
-                  <BookCover novel={novel} size="sm" />
+                  <BookCover novel={novel} size="xs" zoomOnHover />
                 </button>
                 <div className="min-w-0 flex-1">
                   <button
@@ -210,40 +220,40 @@ export function ShelfDrawer({
                       onClose();
                       onOpenNovel(novel.slug);
                     }}
-                    className={`text-left text-sm font-bold line-clamp-1 ${
+                    className={`text-left text-sm font-bold line-clamp-1 transition-colors ${
                       isDark
-                        ? "text-zinc-100 hover:text-[#FF7D54]"
-                        : "text-slate-900 hover:text-[#2563EB]"
+                        ? "text-zinc-100 hover:text-[#FF7D50]"
+                        : "text-stone-900 hover:text-[#C84316]"
                     }`}
                   >
                     {novel.title}
                   </button>
                   <p
-                    className={`mt-0.5 text-xs ${
-                      isDark ? "text-zinc-400" : "text-slate-500"
+                    className={`mt-0.5 text-xs tabular-nums ${
+                      isDark ? "text-zinc-400" : "text-stone-500"
                     }`}
                   >
-                    {novel.author} ·{" "}
-                    {novel.chapterCount.toLocaleString("vi-VN")} chương
+                    {novel.author} · {novel.chapterCount.toLocaleString("vi-VN")} chương
                   </p>
-                  <div className="mt-2 flex items-center gap-2">
+                  <div className="mt-2.5 flex items-center gap-2">
                     <button
                       onClick={() => {
                         onClose();
                         onOpenNovel(novel.slug);
                       }}
-                      className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                      className={`rounded-full px-3.5 py-1 text-xs font-semibold transition active:scale-95 ${
                         isDark
                           ? "bg-white/8 text-zinc-200 hover:bg-white/14"
-                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                          : "bg-stone-100 text-stone-700 hover:bg-stone-200"
                       }`}
                     >
                       Mở mục lục
                     </button>
                     <button
                       onClick={() => onToggleBookmark(novel.slug)}
-                      className={`ml-auto rounded p-1 ${accentText}`}
+                      className={`ml-auto rounded-full p-1.5 transition hover:bg-black/5 ${accentText}`}
                       title="Bỏ lưu"
+                      aria-label={`Bỏ lưu ${novel.title}`}
                     >
                       <Bookmark className="h-4 w-4 fill-current" />
                     </button>
@@ -271,17 +281,17 @@ function EmptyShelf({
 }) {
   return (
     <div
-      className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-12 text-center ${
+      className={`flex flex-col items-center justify-center rounded-2xl border border-dashed px-6 py-12 text-center ${
         isDark
           ? "border-white/12 bg-white/3"
-          : "border-slate-300 bg-white/80"
+          : "border-stone-300 bg-white/80"
       }`}
     >
       {icon}
       <p className="mt-3 text-sm font-bold">{title}</p>
       <p
-        className={`mt-1 text-xs max-w-xs ${
-          isDark ? "text-zinc-400" : "text-slate-500"
+        className={`mt-1 max-w-xs text-xs ${
+          isDark ? "text-zinc-400" : "text-stone-500"
         }`}
       >
         {desc}

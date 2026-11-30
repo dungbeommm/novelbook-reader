@@ -4,9 +4,10 @@
   "description": "Web đọc truyện trực tiếp kết nối kho lưu trữ Hugging Face Storage Bucket (uri410/NovelBook_KhoTruyen)",
   "type": "module",
   "scripts": {
-    "dev": "node --watch server/index.js",
+    "dev": "npm run build && node server/index.js",
     "dev:client": "vite",
     "build": "vite build",
+    "lint": "tsc --noEmit",
     "start": "node server/index.js"
   },
   "keywords": [

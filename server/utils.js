@@ -1,3 +1,27 @@
+export function normalizeBucketId(
+  input = "",
+  fallback = "uri410/NovelBook_KhoTruyen"
+) {
+  let raw = String(input || "").trim();
+  if (!raw) return fallback;
+
+  // Strip protocol & domain if a full Hugging Face URL or hf:// URI was provided
+  raw = raw
+    .replace(/^hf:\/\/buckets\//i, "")
+    .replace(/^https?:\/\/(www\.)?huggingface\.co\/(api\/)?buckets\//i, "")
+    .replace(/^\/?buckets\//i, "")
+    .replace(/^\/+/, "");
+
+  // Drop query/hash and keep only <owner>/<bucketName>
+  raw = raw.split(/[?#]/)[0];
+  const segments = raw.split("/").filter(Boolean);
+  if (segments.length >= 2) {
+    return `${segments[0]}/${segments[1]}`;
+  }
+
+  return fallback;
+}
+
 export function stripVietnameseAccents(input = "") {
   return String(input)
     .normalize("NFD")

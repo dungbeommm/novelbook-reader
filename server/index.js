@@ -7,6 +7,7 @@ import { LibraryStore } from "./libraryStore.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const DIST_DIR = path.resolve(process.cwd(), "dist");
+const WEB_ACCESS_PASS = process.env.WEB_PASS || "NOVELBOOKWEBTRUYEN";
 
 const app = express();
 const bucketService = new BucketService();
@@ -18,6 +19,16 @@ app.use(express.json({ limit: "256kb" }));
 function getReaderId(req) {
   return req.header("x-reader-id") || "default";
 }
+
+// Verify web access password
+app.post("/api/auth/verify", (req, res) => {
+  const submitted =
+    typeof req.body?.password === "string" ? req.body.password.trim() : "";
+  if (!submitted || submitted !== WEB_ACCESS_PASS) {
+    return res.status(401).json({ ok: false, error: "Mật khẩu không đúng" });
+  }
+  res.json({ ok: true });
+});
 
 // Health & Bucket sync status
 app.get("/api/health", (_req, res) => {
@@ -191,9 +202,9 @@ if (fs.existsSync(DIST_DIR)) {
 
 async function start() {
   await Promise.all([bucketService.init(), libraryStore.init()]);
-  app.listen(PORT, () => {
+  app.listen(PORT, "0.0.0.0", () => {
     console.log(
-      `[NovelBook] Backend running at http://localhost:${PORT} (bucket: ${bucketService.bucketId})`
+      `[NovelBook] Backend running at http://0.0.0.0:${PORT} (bucket: ${bucketService.bucketId})`
     );
   });
 }

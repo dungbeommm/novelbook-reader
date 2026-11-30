@@ -23,10 +23,24 @@ function hashString(str: string): number {
 interface BookCoverProps {
   novel: Pick<NovelSummary, "slug" | "title" | "author" | "hasCover" | "language">;
   className?: string;
-  size?: "sm" | "md" | "lg";
+  size?: "xs" | "sm" | "md" | "lg";
+  zoomOnHover?: boolean;
 }
 
-export function BookCover({ novel, className = "", size = "md" }: BookCoverProps) {
+function getMonogram(title: string): string {
+  const words = (title || "N").trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return (words[0] || "N").slice(0, 2).toUpperCase();
+}
+
+export function BookCover({
+  novel,
+  className = "",
+  size = "md",
+  zoomOnHover = false,
+}: BookCoverProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const showRealCover = novel.hasCover && !imgFailed;
@@ -34,7 +48,7 @@ export function BookCover({ novel, className = "", size = "md" }: BookCoverProps
 
   const titleClasses =
     size === "sm"
-      ? "text-[11px] leading-snug line-clamp-3"
+      ? "text-[10px] leading-snug line-clamp-3"
       : size === "lg"
       ? "text-xl leading-snug line-clamp-4"
       : "text-sm leading-snug line-clamp-4";
@@ -48,29 +62,50 @@ export function BookCover({ novel, className = "", size = "md" }: BookCoverProps
 
   return (
     <div
-      className={`relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-slate-200 select-none ${className}`}
+      className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-stone-200/80 select-none ${className}`}
     >
       {showRealCover ? (
         <>
           {!imgLoaded && (
-            <div className="absolute inset-0 animate-pulse bg-gradient-to-br from-slate-200 via-slate-100 to-slate-200" />
+            <div className="absolute inset-0 animate-pulse bg-gradient-to-br from-stone-200 via-stone-100 to-stone-200" />
           )}
           <img
             src={getCoverUrl(novel.slug)}
             alt={novel.title}
             loading="lazy"
+            referrerPolicy="no-referrer"
             onLoad={() => setImgLoaded(true)}
             onError={() => setImgFailed(true)}
-            className={`h-full w-full object-cover ${
+            className={`h-full w-full object-cover transition-all duration-300 ${
               imgLoaded ? "opacity-100" : "opacity-0"
-            }`}
+            } ${zoomOnHover ? "group-hover:scale-[1.03]" : ""}`}
           />
         </>
-      ) : (
+      ) : size === "xs" ? (
         <div
-          className={`relative flex h-full w-full flex-col justify-between bg-gradient-to-br ${palette.bg} p-3 text-center`}
+          className={`relative flex h-full w-full items-center justify-center bg-gradient-to-br ${palette.bg} text-center transition-transform duration-300 ${
+            zoomOnHover ? "group-hover:scale-[1.03]" : ""
+          }`}
           style={{ color: palette.text }}
         >
+          <div className="pointer-events-none absolute inset-y-0 left-0 w-1.5 bg-gradient-to-r from-black/30 via-white/10 to-transparent" />
+          <span
+            className="relative z-10 font-serif-lora text-xs font-bold tracking-wider"
+            style={{ color: palette.accent }}
+          >
+            {getMonogram(novel.title)}
+          </span>
+        </div>
+      ) : (
+        <div
+          className={`relative flex h-full w-full flex-col justify-between bg-gradient-to-br ${palette.bg} p-3 text-center transition-transform duration-300 ${
+            zoomOnHover ? "group-hover:scale-[1.03]" : ""
+          }`}
+          style={{ color: palette.text }}
+        >
+          {/* Subtle book spine sheen */}
+          <div className="pointer-events-none absolute inset-y-0 left-0 w-2.5 bg-gradient-to-r from-black/25 via-white/10 to-transparent" />
+
           <div className="relative z-10 flex items-center justify-center pt-1.5">
             <span
               className="text-[9px] font-bold tracking-[0.22em] uppercase opacity-85"

@@ -56,6 +56,15 @@ export function fetchHealth(): Promise<BucketStatus> {
   return apiFetch<BucketStatus>("/api/health");
 }
 
+export function verifyAccessPassword(
+  password: string
+): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>("/api/auth/verify", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+}
+
 export function triggerSync(wait = true): Promise<BucketStatus> {
   return apiFetch<BucketStatus>(`/api/sync?wait=${wait ? "1" : "0"}`, {
     method: "POST",
