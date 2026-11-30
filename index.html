@@ -1,0 +1,32 @@
+<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Thư viện truyện — NovelBook</title>
+<link rel="stylesheet" href="assets/app.css"></head><body>
+<header><a class="logo" href="index.html">📖 NovelBook</a>
+<input id="q" placeholder="Tìm truyện, tác giả…" oninput="draw()">
+<button class="btn" onclick="toggleDark()">🌙 / ☀️</button></header>
+<div style="padding:14px 16px 0;display:flex;gap:8px;flex-wrap:wrap;max-width:1200px;margin:0 auto">
+<button class="btn" onclick="setSort('recent')">Mới cập nhật</button>
+<button class="btn" onclick="setSort('az')">A–Z</button>
+<button class="btn" onclick="setSort('chapters')">Nhiều chương</button>
+<span id="count" style="color:var(--muted);align-self:center"></span></div>
+<div class="grid" id="grid"></div>
+<script>var STORIES = [{"slug": "hai-tac-tren-thuyen-mu-rom-nha-huan-luyen", "title": "Hải Tặc: Trên Thuyền Mũ Rơm Nhà Huấn Luyện", "author": "Qidian", "status": "", "total": 561, "cover": "covers/hai-tac-tren-thuyen-mu-rom-nha-huan-luyen.jpg"}, {"slug": "ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta", "title": "Kẻ Nào Tháo Nút Đăng Xuất Game Tiên Hiệp Của Ta?", "author": "Cauvong", "status": "", "total": 624, "cover": "covers/ke-nao-thao-nut-dang-xuat-game-tien-hiep-cua-ta.jpg"}, {"slug": "di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat", "title": "Đi Biển Bắt Hải Sản Bắt Đầu Một Thanh Cát Xúc Nhận Thầu Toàn Bộ Bãi Cát", "author": "", "status": "", "total": 1523, "cover": "covers/di-bien-bat-hai-san-bat-dau-mot-thanh-cat-xuc-nhan-thau-toan-bo-bai-cat.jpg"}]; var sortMode='recent';
+function setSort(m){sortMode=m;draw();}
+function draw(){
+  var q=(document.getElementById('q').value||'').toLowerCase();
+  var list=STORIES.filter(function(s){return !q||s.title.toLowerCase().includes(q)||s.author.toLowerCase().includes(q);});
+  if(sortMode==='az') list.sort(function(a,b){return a.title.localeCompare(b.title);});
+  if(sortMode==='chapters') list.sort(function(a,b){return b.total-a.total;});
+  document.getElementById('count').textContent=list.length+' truyện';
+  document.getElementById('grid').innerHTML=list.map(function(s){
+    return '<a class="card" href="story/'+s.slug+'/index.html">'
+      +(s.cover?'<img loading="lazy" src="'+s.cover+'" alt="">':'')
+      +'<div class="pad"><h3>'+s.title.replace(/</g,'&lt;')+'</h3><div class="meta">'
+      +s.author.replace(/</g,'&lt;')+'<br>'+s.total+' chương '
+      +(s.status?'<span class="badge">'+s.status+'</span>':'')+'</div></div></a>';
+  }).join('') || '<div class="center">Chưa có truyện nào.</div>';
+}
+draw();</script>
+<script src="assets/app.js"></script>
+</body></html>
