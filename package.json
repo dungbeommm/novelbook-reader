@@ -1,0 +1,37 @@
+{
+  "name": "novelbook-reader",
+  "version": "1.0.0",
+  "description": "Web đọc truyện trực tiếp kết nối kho lưu trữ Hugging Face Storage Bucket (uri410/NovelBook_KhoTruyen)",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch server/index.js",
+    "dev:client": "vite",
+    "build": "vite build",
+    "start": "node server/index.js"
+  },
+  "keywords": [
+    "novel",
+    "reader",
+    "huggingface",
+    "vietnamese"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "compression": "^1.8.2",
+    "express": "^5.3.0",
+    "lucide-react": "^1.84.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/compression": "^1.8.1",
+    "@types/express": "^5.0.6",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}
