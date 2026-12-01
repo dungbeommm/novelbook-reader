@@ -1,0 +1,20 @@
+name = "novelbook-reader"
+main = "worker/index.js"
+compatibility_date = "2025-03-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[vars]
+HF_BUCKET_ID = "uri410/NovelBook_KhoTruyen"
+WEB_PASS = "NOVELBOOKWEBTRUYEN"
+
+# (Tùy chọn) Bật Cloudflare KV để lưu tủ truyện & cache vĩnh viễn:
+# Chạy: npx wrangler kv namespace create NOVELBOOK_KV
+# Sau đó bỏ comment 3 dòng dưới và dán id vào:
+# [[kv_namespaces]]
+# binding = "NOVELBOOK_KV"
+# id = "YOUR_KV_NAMESPACE_ID"

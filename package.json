@@ -7,6 +7,9 @@
     "dev": "npm run build && node server/index.js",
     "dev:client": "vite",
     "build": "vite build",
+    "build:worker": "node scripts/build-catalog.mjs && vite build",
+    "dev:worker": "npx wrangler dev",
+    "deploy:worker": "npm run build:worker && npx wrangler deploy",
     "lint": "tsc --noEmit",
     "start": "node server/index.js"
   },
