@@ -3,5 +3,4 @@ dist/
 .cache/
 .env
 *.log
-public/catalog.json
 .wrangler/
