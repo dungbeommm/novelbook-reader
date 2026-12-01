@@ -70,6 +70,10 @@ export class WorkerBucketStore {
     this.resolveBase = `https://huggingface.co/buckets/${this.bucketId}/resolve`;
 
     this.novels = [];
+    this.tailTuples = [];
+    this.precomputedFacets = null;
+    this.precomputedFeatured = null;
+    this.precomputedRankings = null;
     this.bySlug = new Map();
     this.byFolder = new Map();
     this.chaptersBySlug = new Map();
@@ -79,9 +83,64 @@ export class WorkerBucketStore {
     this.syncError = null;
   }
 
+  inflateTuple(tuple) {
+    const [folder, slug, updatedAt] = tuple;
+    return {
+      slug,
+      folder,
+      title: folder,
+      author: "Đang cập nhật",
+      status: "Đang cập nhật",
+      description: "",
+      tags: [],
+      language: "vi",
+      hasCover: false,
+      coverFile: "",
+      totalChapters: 0,
+      chapterCount: 0,
+      updatedAt: updatedAt || null,
+    };
+  }
+
+  findBySlug(slug) {
+    const cached = this.bySlug.get(slug);
+    if (cached) return cached;
+    for (let i = 0; i < this.tailTuples.length; i++) {
+      const t = this.tailTuples[i];
+      if (t[1] === slug) {
+        const inflated = this.inflateTuple(t);
+        this.bySlug.set(slug, inflated);
+        return inflated;
+      }
+    }
+    return null;
+  }
+
   applyCatalogData(parsed) {
     this.bucketMeta = parsed.bucketMeta || null;
     this.lastSyncedAt = parsed.lastSyncedAt || null;
+
+    if (parsed.v === 2) {
+      this.novels = Array.isArray(parsed.head) ? parsed.head : [];
+      this.tailTuples = Array.isArray(parsed.tail) ? parsed.tail : [];
+      this.precomputedFacets = parsed.facets || null;
+      this.precomputedFeatured = parsed.featured || null;
+      this.precomputedRankings = parsed.rankings || null;
+
+      this.bySlug = new Map();
+      this.byFolder = new Map();
+      this.chaptersBySlug = new Map();
+      for (const summary of this.novels) {
+        this.bySlug.set(summary.slug, summary);
+        if (summary.folder) this.byFolder.set(summary.folder, summary);
+      }
+      return;
+    }
+
+    this.tailTuples = [];
+    this.precomputedFacets = null;
+    this.precomputedFeatured = null;
+    this.precomputedRankings = null;
 
     const novels = [];
     const bySlug = new Map();
@@ -143,7 +202,13 @@ export class WorkerBucketStore {
         );
         if (assetRes.ok) {
           const parsed = await assetRes.json();
-          if (parsed && Array.isArray(parsed.novels) && parsed.novels.length > 0) {
+          const hasData =
+            parsed &&
+            ((Array.isArray(parsed.novels) && parsed.novels.length > 0) ||
+              (parsed.v === 2 &&
+                ((parsed.head && parsed.head.length > 0) ||
+                  (parsed.tail && parsed.tail.length > 0))));
+          if (hasData) {
             this.applyCatalogData(parsed);
             return;
           }
@@ -387,7 +452,7 @@ export class WorkerBucketStore {
     return {
       bucketId: this.bucketId,
       bucketUrl: `https://huggingface.co/buckets/${this.bucketId}`,
-      novelCount: this.novels.length,
+      novelCount: this.novels.length + this.tailTuples.length,
       withCoverCount: withCover,
       totalChapters,
       totalBucketFiles: this.bucketMeta?.totalFiles || null,
@@ -409,11 +474,58 @@ export class WorkerBucketStore {
     page = 1,
     limit = 24,
   } = {}) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 24, 1), 200);
+    const hasQuery = Boolean(q && q.trim());
+    const hasTagOrCoverFilter =
+      (tag && tag !== "all") ||
+      hasCover === "true" ||
+      hasCover === "1" ||
+      (lang && lang !== "all") ||
+      (status && status !== "all" && status !== "Đang cập nhật");
+
+    // Fast path for default unfiltered browsing (page 1..N across all 23k+ novels in <1ms)
+    if (!hasQuery && !hasTagOrCoverFilter && sort === "updated") {
+      const headSorted = [...this.novels].sort((a, b) => {
+        if (a.hasCover !== b.hasCover) return a.hasCover ? -1 : 1;
+        const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
+        const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
+        if (tB !== tA) return tB - tA;
+        return b.chapterCount - a.chapterCount;
+      });
+
+      const total = headSorted.length + this.tailTuples.length;
+      const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+      const safePage = Math.min(Math.max(Number(page) || 1, 1), totalPages);
+      const start = (safePage - 1) * safeLimit;
+      const end = start + safeLimit;
+
+      const items = [];
+      for (let i = start; i < end && i < total; i++) {
+        if (i < headSorted.length) {
+          items.push(headSorted[i]);
+        } else {
+          items.push(this.inflateTuple(this.tailTuples[i - headSorted.length]));
+        }
+      }
+
+      return {
+        items,
+        featured: this.precomputedFeatured || [],
+        rankings: this.precomputedRankings || [],
+        pagination: { page: safePage, limit: safeLimit, total, totalPages },
+        facets: this.precomputedFacets || {
+          statuses: {},
+          tags: [],
+          languages: { vi: total, zh: 0 },
+        },
+      };
+    }
+
     let filtered = this.novels;
 
-    if (q && q.trim()) {
+    if (hasQuery) {
       const needle = stripVietnameseAccents(q.trim());
-      filtered = filtered.filter((n) => {
+      const headMatches = this.novels.filter((n) => {
         const key =
           n.searchKey ||
           (n.searchKey = stripVietnameseAccents(
@@ -421,7 +533,19 @@ export class WorkerBucketStore {
           ));
         return key.includes(needle);
       });
+      const tailMatches = [];
+      for (let i = 0; i < this.tailTuples.length && tailMatches.length < 100; i++) {
+        const t = this.tailTuples[i];
+        if (
+          t[1].includes(needle) ||
+          stripVietnameseAccents(t[0]).includes(needle)
+        ) {
+          tailMatches.push(this.inflateTuple(t));
+        }
+      }
+      filtered = [...headMatches, ...tailMatches];
     }
+
     if (status && status !== "all") {
       filtered = filtered.filter((n) => n.status === status);
     }
@@ -461,52 +585,26 @@ export class WorkerBucketStore {
         break;
     }
 
-    const safeLimit = Math.min(Math.max(Number(limit) || 24, 1), 200);
     const total = sorted.length;
     const totalPages = Math.max(1, Math.ceil(total / safeLimit));
     const safePage = Math.min(Math.max(Number(page) || 1, 1), totalPages);
     const start = (safePage - 1) * safeLimit;
     const items = sorted.slice(start, start + safeLimit);
 
-    const tagCounts = new Map();
-    const statusCounts = {};
-    for (const n of this.novels) {
-      statusCounts[n.status] = (statusCounts[n.status] || 0) + 1;
-      for (const t of n.tags || []) {
-        tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-      }
-    }
-    const topTags = Array.from(tagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 24)
-      .map(([name, count]) => ({ name, count }));
-
-    const featured = this.novels
-      .filter((n) => n.hasCover && n.description && n.description.length > 60)
-      .sort((a, b) => b.chapterCount - a.chapterCount)
-      .slice(0, 6);
-
-    const rankings = [...this.novels]
-      .sort((a, b) => b.chapterCount - a.chapterCount)
-      .slice(0, 10);
-
     return {
       items,
-      featured,
-      rankings,
+      featured: this.precomputedFeatured || [],
+      rankings: this.precomputedRankings || [],
       pagination: {
         page: safePage,
         limit: safeLimit,
         total,
         totalPages,
       },
-      facets: {
-        statuses: statusCounts,
-        tags: topTags,
-        languages: {
-          vi: this.novels.filter((n) => n.language === "vi").length,
-          zh: this.novels.filter((n) => n.language === "zh").length,
-        },
+      facets: this.precomputedFacets || {
+        statuses: {},
+        tags: [],
+        languages: { vi: total, zh: 0 },
       },
     };
   }
@@ -515,7 +613,7 @@ export class WorkerBucketStore {
     const existing = this.chaptersBySlug.get(slug);
     if (existing && existing.length > 0) return existing;
 
-    const summary = this.bySlug.get(slug);
+    const summary = this.findBySlug(slug);
     if (!summary) return [];
 
     const cacheKey = new Request(
@@ -557,7 +655,7 @@ export class WorkerBucketStore {
   }
 
   async getNovelDetail(slug, ctx) {
-    const summary = this.bySlug.get(slug);
+    const summary = this.findBySlug(slug);
     if (!summary) return null;
     const chapters = await this.ensureChaptersForSlug(slug, ctx);
     return {
@@ -570,8 +668,8 @@ export class WorkerBucketStore {
   }
 
   async getCoverResponse(slug, ctx) {
-    const summary = this.bySlug.get(slug);
-    if (!summary || !summary.hasCover) return null;
+    const summary = this.findBySlug(slug);
+    if (!summary) return null;
 
     const coverFile = summary.coverFile || "cover.png";
     const coverUrl = `${this.resolveBase}/${encodeBucketPath(
@@ -598,7 +696,7 @@ export class WorkerBucketStore {
   }
 
   async getChapterContent(slug, indexInput, ctx) {
-    const summary = this.bySlug.get(slug);
+    const summary = this.findBySlug(slug);
     if (!summary) return null;
     const chapters = await this.ensureChaptersForSlug(slug, ctx);
     if (chapters.length === 0) return { error: "NOVEL_EMPTY" };

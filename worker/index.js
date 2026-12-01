@@ -277,12 +277,12 @@ export default {
       const state = await getReaderState(env, readerId);
       const enrichedHistory = state.history
         .map((h) => {
-          const novel = store.bySlug.get(h.slug);
+          const novel = store.findBySlug(h.slug);
           return novel ? { ...h, novel } : null;
         })
         .filter(Boolean);
       const bookmarkedNovels = state.bookmarks
-        .map((slug) => store.bySlug.get(slug))
+        .map((slug) => store.findBySlug(slug))
         .filter(Boolean);
 
       return jsonResponse({
