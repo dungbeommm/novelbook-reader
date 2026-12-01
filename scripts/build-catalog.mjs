@@ -13,6 +13,7 @@ import {
 const PUBLIC_DIR = path.resolve(process.cwd(), "public");
 const OUT_FILE = path.join(PUBLIC_DIR, "catalog.json");
 const MAX_DETAIL_FETCH = Number(process.env.BUILD_CATALOG_DETAIL_LIMIT || 120);
+const MAX_CATALOG_ITEMS = Number(process.env.BUILD_CATALOG_MAX_ITEMS || 3000);
 
 async function fetchInfoOnly(service, dir) {
   const folder = dir.path;
@@ -104,10 +105,10 @@ async function main() {
       });
 
     const headDirs = storyDirs.slice(0, MAX_DETAIL_FETCH);
-    const tailDirs = storyDirs.slice(MAX_DETAIL_FETCH);
+    const tailDirs = storyDirs.slice(MAX_DETAIL_FETCH, MAX_CATALOG_ITEMS);
 
     console.log(
-      `[build-catalog] Found ${storyDirs.length} novels; fetching details for top ${headDirs.length}...`
+      `[build-catalog] Found ${storyDirs.length} novels; indexing top ${Math.min(storyDirs.length, MAX_CATALOG_ITEMS)} (details for ${headDirs.length})...`
     );
 
     const headRecords = await mapWithConcurrency(headDirs, 4, (dir) =>
@@ -127,8 +128,6 @@ async function main() {
       totalChapters: 0,
       chapterCount: 0,
       updatedAt: dir.uploadedAt || null,
-      sourceType: "dir-index",
-      searchKey: stripVietnameseAccents(dir.path),
     }));
 
     const allRecords = service.buildCanonicalRecords([
@@ -136,13 +135,15 @@ async function main() {
       ...tailRecords,
     ]);
 
-    // Assign deterministic slugs
+    // Assign deterministic slugs and omit searchKey to keep catalog.json under ~1MB for Worker CPU limit
     const usedSlugs = new Map();
     for (const rec of allRecords) {
       const baseSlug = slugify(rec.title || rec.folder);
       const count = (usedSlugs.get(baseSlug) || 0) + 1;
       usedSlugs.set(baseSlug, count);
       rec.slug = count === 1 ? baseSlug : `${baseSlug}-${count}`;
+      delete rec.searchKey;
+      delete rec.sourceType;
     }
 
     const payload = {

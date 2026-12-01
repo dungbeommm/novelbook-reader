@@ -413,7 +413,14 @@ export class WorkerBucketStore {
 
     if (q && q.trim()) {
       const needle = stripVietnameseAccents(q.trim());
-      filtered = filtered.filter((n) => n.searchKey.includes(needle));
+      filtered = filtered.filter((n) => {
+        const key =
+          n.searchKey ||
+          (n.searchKey = stripVietnameseAccents(
+            `${n.title} ${n.author} ${n.folder}`
+          ));
+        return key.includes(needle);
+      });
     }
     if (status && status !== "all") {
       filtered = filtered.filter((n) => n.status === status);

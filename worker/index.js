@@ -12,6 +12,14 @@ const DEFAULT_READER_SETTINGS = {
 };
 
 const memoryLibrary = new Map();
+let cachedStore = null;
+
+function getStore(env) {
+  if (!cachedStore) {
+    cachedStore = new WorkerBucketStore(env);
+  }
+  return cachedStore;
+}
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -101,7 +109,75 @@ export default {
       return jsonResponse({ ok: true });
     }
 
-    const store = new WorkerBucketStore(env);
+    // Library write/delete/settings routes don't need full catalog loaded
+    const readerId = getReaderId(request);
+
+    if (pathname === "/api/library/bookmark" && method === "POST") {
+      const { slug, bookmarked } = await readJsonBody(request);
+      if (!slug) {
+        return jsonResponse({ error: "Truyện không tồn tại" }, 404);
+      }
+      const state = await getReaderState(env, readerId);
+      const exists = state.bookmarks.includes(slug);
+      const shouldBookmark =
+        typeof bookmarked === "boolean" ? bookmarked : !exists;
+
+      if (shouldBookmark && !exists) {
+        state.bookmarks.unshift(slug);
+      } else if (!shouldBookmark && exists) {
+        state.bookmarks = state.bookmarks.filter((s) => s !== slug);
+      }
+      await saveReaderState(env, readerId, state);
+      return jsonResponse({
+        bookmarked: shouldBookmark,
+        bookmarks: state.bookmarks,
+      });
+    }
+
+    if (pathname === "/api/library/progress" && method === "POST") {
+      const { slug, chapterIndex, chapterTitle, scrollRatio } =
+        await readJsonBody(request);
+      if (!slug) {
+        return jsonResponse({ error: "Truyện không tồn tại" }, 404);
+      }
+      const state = await getReaderState(env, readerId);
+      const entry = {
+        slug,
+        chapterIndex: Number(chapterIndex),
+        chapterTitle: String(chapterTitle || `Chương ${chapterIndex}`),
+        scrollRatio: Math.max(0, Math.min(1, Number(scrollRatio) || 0)),
+        updatedAt: new Date().toISOString(),
+      };
+      state.history = [
+        entry,
+        ...state.history.filter((h) => h.slug !== slug),
+      ].slice(0, 60);
+      await saveReaderState(env, readerId, state);
+      return jsonResponse({ ok: true, entry });
+    }
+
+    const delHistoryMatch = pathname.match(/^\/api\/library\/history\/([^/]+)$/);
+    if (delHistoryMatch && method === "DELETE") {
+      const slug = decodeURIComponent(delHistoryMatch[1]);
+      const state = await getReaderState(env, readerId);
+      state.history = state.history.filter((h) => h.slug !== slug);
+      await saveReaderState(env, readerId, state);
+      return jsonResponse({ ok: true, history: state.history });
+    }
+
+    if (pathname === "/api/library/settings" && method === "PUT") {
+      const nextSettings = await readJsonBody(request);
+      const state = await getReaderState(env, readerId);
+      state.settings = {
+        ...DEFAULT_READER_SETTINGS,
+        ...state.settings,
+        ...nextSettings,
+      };
+      await saveReaderState(env, readerId, state);
+      return jsonResponse({ ok: true, settings: state.settings });
+    }
+
+    const store = getStore(env);
     await store.ensureLoaded();
 
     // GET /api/health
@@ -197,9 +273,6 @@ export default {
       }
     }
 
-    // Library routes
-    const readerId = getReaderId(request);
-
     if (pathname === "/api/library" && method === "GET") {
       const state = await getReaderState(env, readerId);
       const enrichedHistory = state.history
@@ -218,71 +291,6 @@ export default {
         history: enrichedHistory,
         settings: state.settings,
       });
-    }
-
-    if (pathname === "/api/library/bookmark" && method === "POST") {
-      const { slug, bookmarked } = await readJsonBody(request);
-      if (!slug || !store.bySlug.has(slug)) {
-        return jsonResponse({ error: "Truyện không tồn tại" }, 404);
-      }
-      const state = await getReaderState(env, readerId);
-      const exists = state.bookmarks.includes(slug);
-      const shouldBookmark =
-        typeof bookmarked === "boolean" ? bookmarked : !exists;
-
-      if (shouldBookmark && !exists) {
-        state.bookmarks.unshift(slug);
-      } else if (!shouldBookmark && exists) {
-        state.bookmarks = state.bookmarks.filter((s) => s !== slug);
-      }
-      await saveReaderState(env, readerId, state);
-      return jsonResponse({
-        bookmarked: shouldBookmark,
-        bookmarks: state.bookmarks,
-      });
-    }
-
-    if (pathname === "/api/library/progress" && method === "POST") {
-      const { slug, chapterIndex, chapterTitle, scrollRatio } =
-        await readJsonBody(request);
-      if (!slug || !store.bySlug.has(slug)) {
-        return jsonResponse({ error: "Truyện không tồn tại" }, 404);
-      }
-      const state = await getReaderState(env, readerId);
-      const entry = {
-        slug,
-        chapterIndex: Number(chapterIndex),
-        chapterTitle: String(chapterTitle || `Chương ${chapterIndex}`),
-        scrollRatio: Math.max(0, Math.min(1, Number(scrollRatio) || 0)),
-        updatedAt: new Date().toISOString(),
-      };
-      state.history = [
-        entry,
-        ...state.history.filter((h) => h.slug !== slug),
-      ].slice(0, 60);
-      await saveReaderState(env, readerId, state);
-      return jsonResponse({ ok: true, entry });
-    }
-
-    const delHistoryMatch = pathname.match(/^\/api\/library\/history\/([^/]+)$/);
-    if (delHistoryMatch && method === "DELETE") {
-      const slug = decodeURIComponent(delHistoryMatch[1]);
-      const state = await getReaderState(env, readerId);
-      state.history = state.history.filter((h) => h.slug !== slug);
-      await saveReaderState(env, readerId, state);
-      return jsonResponse({ ok: true, history: state.history });
-    }
-
-    if (pathname === "/api/library/settings" && method === "PUT") {
-      const nextSettings = await readJsonBody(request);
-      const state = await getReaderState(env, readerId);
-      state.settings = {
-        ...DEFAULT_READER_SETTINGS,
-        ...state.settings,
-        ...nextSettings,
-      };
-      await saveReaderState(env, readerId, state);
-      return jsonResponse({ ok: true, settings: state.settings });
     }
 
     return jsonResponse({ error: "Not Found" }, 404);
