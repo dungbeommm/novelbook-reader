@@ -19,6 +19,9 @@ export interface NovelSummary {
   chapterCount: number;
   updatedAt: string | null;
   sourceType: "info-json" | "tree-fallback";
+  genre?: string;
+  translationStatus?: "DaDich" | "DangDich" | "ChuaDich" | "";
+  enriched?: boolean;
 }
 
 export interface NovelDetail extends NovelSummary {

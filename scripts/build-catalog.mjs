@@ -2,22 +2,20 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { BucketService } from "../server/bucketService.js";
 import {
-  cleanDescription,
-  detectLanguage,
+  applyInfoToSummary,
   encodeBucketPath,
   mapWithConcurrency,
-  slugify,
-  stripVietnameseAccents,
 } from "../server/utils.js";
 
 const PUBLIC_DIR = path.resolve(process.cwd(), "public");
 const OUT_FILE = path.join(PUBLIC_DIR, "catalog.json");
 const MAX_DETAIL_FETCH = Number(process.env.BUILD_CATALOG_DETAIL_LIMIT || 120);
 
-async function fetchInfoOnly(service, dir) {
-  const folder = dir.path;
-  const infoUrl = `${service.resolveBase}/${encodeBucketPath(`${folder}/info.json`)}`;
-  let info = null;
+let rateLimited = false;
+
+async function fetchInfoOnly(service, summary) {
+  if (rateLimited) return summary;
+  const infoUrl = `${service.resolveBase}/${encodeBucketPath(`${summary.folder}/info.json`)}`;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -25,41 +23,30 @@ async function fetchInfoOnly(service, dir) {
       headers: { "User-Agent": "NovelBookReader-Build/1.0" },
       signal: controller.signal,
     }).finally(() => clearTimeout(timer));
+    if (res.status === 429) {
+      rateLimited = true;
+      console.warn("[build-catalog] HF returned 429; stopping detail fetch");
+      return summary;
+    }
     if (res.ok) {
-      info = await res.json();
+      const info = await res.json();
+      applyInfoToSummary(summary, info); // chapters counted, then discarded
     }
   } catch {
-    // fallback to folder summary
+    // keep the lightweight summary
   }
+  return summary;
+}
 
-  const rawTitle = (info?.title || folder).trim();
-  const author = (info?.author || "Đang cập nhật").trim();
-  const status = (info?.status || "Đang cập nhật").trim();
-  const { description, tags } = cleanDescription(info?.description || "");
-  const chapters = Array.isArray(info?.chapters) ? info.chapters : [];
-  const language = detectLanguage(chapters, description);
-  const hasCover =
-    typeof info?.cover === "string" ? info.cover.trim().length > 0 : false;
-  const chapterCount = chapters.length;
-  const totalChapters = Math.max(
-    chapterCount,
-    Number(info?.total_chapters || 0)
-  );
-
-  return {
-    folder,
-    title: rawTitle,
-    author,
-    status,
-    description,
-    tags,
-    language,
-    hasCover,
-    coverFile: info?.cover || (hasCover ? "cover.png" : ""),
-    totalChapters,
-    chapterCount,
-    updatedAt: dir.uploadedAt || null,
-  };
+function isStaleCatalog(existing) {
+  if (!existing || existing.v !== 2) return true;
+  const total = (existing.head?.length || 0) + (existing.tail?.length || 0);
+  if (total === 0) return true;
+  // Pre-TongKho catalogs stored bare root folder names; those paths no
+  // longer resolve, so they must be rebuilt even without FORCE_SYNC.
+  const sampleFolder =
+    existing.tail?.[0]?.[0] || existing.head?.[0]?.folder || "";
+  return !sampleFolder.includes("/");
 }
 
 async function main() {
@@ -68,7 +55,7 @@ async function main() {
   if (process.env.FORCE_SYNC !== "1") {
     try {
       const existing = JSON.parse(await fs.readFile(OUT_FILE, "utf8"));
-      if (existing?.v === 2 && (existing.head?.length || existing.tail?.length)) {
+      if (!isStaleCatalog(existing)) {
         console.log(
           `[build-catalog] Using existing v2 public/catalog.json (${
             (existing.head?.length || 0) + (existing.tail?.length || 0)
@@ -76,6 +63,7 @@ async function main() {
         );
         return;
       }
+      console.log("[build-catalog] Existing catalog is stale (pre-TongKho paths); rebuilding");
     } catch {
       // proceed to build
     }
@@ -83,70 +71,38 @@ async function main() {
 
   const service = new BucketService();
   try {
-    console.log(`[build-catalog] Fetching root tree from ${service.bucketId}...`);
-    const [bucketMeta, rootItems] = await Promise.all([
+    console.log(`[build-catalog] Discovering novels from ${service.bucketId}...`);
+    const [bucketMeta, discovered] = await Promise.all([
       service.fetchBucketMeta().catch(() => null),
-      service.fetchTreePaginated(""),
+      service.discoverSummaries(),
     ]);
 
-    const storyDirs = rootItems
-      .filter(
-        (item) =>
-          item.type === "directory" &&
-          !item.path.startsWith("_") &&
-          !item.path.startsWith(".")
-      )
-      .sort((a, b) => {
-        const tA = a.uploadedAt ? Date.parse(a.uploadedAt) : 0;
-        const tB = b.uploadedAt ? Date.parse(b.uploadedAt) : 0;
-        return tB - tA;
-      });
-
-    const headDirs = storyDirs.slice(0, MAX_DETAIL_FETCH);
-    const tailDirs = storyDirs.slice(MAX_DETAIL_FETCH);
+    // Canonical order + slug assignment across the whole catalog first, so
+    // head/tail slugs never collide.
+    const ordered = service.buildCanonicalRecords(discovered);
+    const headSummaries = ordered.slice(0, MAX_DETAIL_FETCH);
+    const tailSummaries = ordered.slice(MAX_DETAIL_FETCH);
 
     console.log(
-      `[build-catalog] Found ${storyDirs.length} novels; fetching details for top ${headDirs.length}...`
+      `[build-catalog] Found ${ordered.length} novels; fetching details for top ${headSummaries.length}...`
+    );
+    const headRecords = await mapWithConcurrency(headSummaries, 4, (summary) =>
+      fetchInfoOnly(service, summary)
     );
 
-    const headRecords = await mapWithConcurrency(headDirs, 4, (dir) =>
-      fetchInfoOnly(service, dir)
-    );
-
-    // Sort headRecords canonically and assign slugs across ALL novels
-    headRecords.sort((a, b) => {
-      const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
-      const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
-      if (tB !== tA) return tB - tA;
-      return a.title.localeCompare(b.title, "vi");
-    });
-
-    const usedSlugs = new Map();
-    const assignSlug = (titleOrFolder) => {
-      const baseSlug = slugify(titleOrFolder);
-      const count = (usedSlugs.get(baseSlug) || 0) + 1;
-      usedSlugs.set(baseSlug, count);
-      return count === 1 ? baseSlug : `${baseSlug}-${count}`;
-    };
-
-    for (const rec of headRecords) {
-      rec.slug = assignSlug(rec.title || rec.folder);
-    }
-
-    // Compact tuples for remaining ~23k novels: [folder, slug, updatedAt]
-    const tailTuples = tailDirs.map((dir) => [
-      dir.path,
-      assignSlug(dir.path),
-      dir.uploadedAt || "",
+    // Compact tuples for the remaining novels: [folder, slug, updatedAt].
+    // Folder is the full TongKho path; the worker derives title/genre from it.
+    const tailTuples = tailSummaries.map((n) => [
+      n.folder,
+      n.slug,
+      n.updatedAt || "",
     ]);
 
-    // Precompute facets, featured, rankings once at build time
     const tagCounts = new Map();
     const statusCounts = {};
-    let viCount = tailTuples.length;
+    let viCount = 0;
     let zhCount = 0;
-
-    for (const n of headRecords) {
+    for (const n of ordered) {
       statusCounts[n.status] = (statusCounts[n.status] || 0) + 1;
       if (n.language === "zh") zhCount++;
       else viCount++;
@@ -154,11 +110,6 @@ async function main() {
         tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
       }
     }
-    if (tailTuples.length > 0) {
-      statusCounts["Đang cập nhật"] =
-        (statusCounts["Đang cập nhật"] || 0) + tailTuples.length;
-    }
-
     const topTags = Array.from(tagCounts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 24)
@@ -168,7 +119,6 @@ async function main() {
       .filter((n) => n.hasCover && n.description && n.description.length > 60)
       .sort((a, b) => b.chapterCount - a.chapterCount)
       .slice(0, 6);
-
     const rankings = [...headRecords]
       .sort((a, b) => b.chapterCount - a.chapterCount)
       .slice(0, 10);
@@ -178,7 +128,7 @@ async function main() {
       bucketId: service.bucketId,
       bucketMeta,
       lastSyncedAt: new Date().toISOString(),
-      totalCount: headRecords.length + tailTuples.length,
+      totalCount: ordered.length,
       facets: {
         statuses: statusCounts,
         tags: topTags,

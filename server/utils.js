@@ -171,3 +171,112 @@ export async function mapWithConcurrency(items, concurrency, fn) {
   await Promise.all(workers);
   return results;
 }
+
+// --- TongKho bucket layout -------------------------------------------------
+// Stories live at TongKho/<DaDich|DangDich|ChuaDich>/<genre>/<title> and are
+// indexed by _catalog_tongkho/mapping.json ({ title: folder }). A few story
+// folders may still sit at the bucket root.
+export const TONGKHO_GROUPS = ["DaDich", "DangDich", "ChuaDich"];
+export const MAPPING_PATH = "_catalog_tongkho/mapping.json";
+const ROOT_NON_STORY_DIRS = new Set(["Log", "TongKho"]);
+
+export function isRootStoryDir(name) {
+  return (
+    Boolean(name) &&
+    !ROOT_NON_STORY_DIRS.has(name) &&
+    !name.startsWith("_") &&
+    !name.startsWith(".")
+  );
+}
+
+export function parseStoryFolder(folder, titleHint = "") {
+  const parts = String(folder || "").split("/").filter(Boolean);
+  let genre = "";
+  let translationStatus = "";
+  let title = titleHint || parts[parts.length - 1] || folder;
+  if (parts[0] === "TongKho" && TONGKHO_GROUPS.includes(parts[1])) {
+    translationStatus = parts[1];
+    if (parts.length >= 4) {
+      genre = parts[2];
+      title = titleHint || parts.slice(3).join("/");
+    } else if (parts.length === 3) {
+      title = titleHint || parts[2];
+    }
+  }
+  return { title, genre, translationStatus };
+}
+
+// Lightweight summary built from the folder path alone: no info.json fetch,
+// no chapters[] retained. Safe to build for the whole 26k catalog on 1GB RAM.
+export function summaryFromStoryFolder(folder, { titleHint = "", updatedAt = null } = {}) {
+  const { title, genre, translationStatus } = parseStoryFolder(folder, titleHint);
+  const summary = {
+    folder,
+    title,
+    author: "Đang cập nhật",
+    status: "Đang cập nhật",
+    description: "",
+    tags: genre ? [genre] : [],
+    language: translationStatus === "ChuaDich" ? "zh" : "vi",
+    // Optimistic: most folders carry cover.png; the cover endpoint flips
+    // this to false on a real 404, enrich corrects it from info.json.
+    hasCover: true,
+    coverFile: "cover.png",
+    totalChapters: 0,
+    chapterCount: 0,
+    updatedAt: updatedAt || null,
+    sourceType: "tree-fallback",
+    genre,
+    translationStatus,
+    enriched: false,
+  };
+  summary.searchKey = stripVietnameseAccents(
+    `${title} ${summary.author} ${folder} ${genre}`
+  );
+  return summary;
+}
+
+// Merge an info.json payload into a summary in place. Returns the chapter
+// list; callers that only enrich should discard it so chapters of the whole
+// catalog are never retained in RAM.
+export function applyInfoToSummary(summary, info) {
+  const chapters = Array.isArray(info?.chapters)
+    ? info.chapters.map((ch, i) => ({
+        index: Number(ch.index ?? i + 1),
+        title: String(ch.title || ch.file || `Chương ${i + 1}`).trim(),
+        file: ch.file,
+      }))
+    : [];
+  chapters.sort((a, b) => a.index - b.index);
+
+  if (info?.title) summary.title = String(info.title).trim();
+  if (info?.author) summary.author = String(info.author).trim();
+  const status = String(info?.status || "").trim();
+  if (status) summary.status = status;
+  const { description, tags } = cleanDescription(info?.description || "");
+  if (description) summary.description = description;
+  const mergedTags = [];
+  for (const t of [summary.genre, ...tags]) {
+    if (t && !mergedTags.includes(t)) mergedTags.push(t);
+  }
+  summary.tags = mergedTags.slice(0, 12);
+  summary.language =
+    summary.translationStatus === "ChuaDich"
+      ? "zh"
+      : detectLanguage(chapters, summary.description);
+  if (typeof info?.cover === "string") {
+    summary.coverFile = info.cover.trim();
+    summary.hasCover = summary.coverFile.length > 0;
+  }
+  summary.chapterCount = chapters.length;
+  summary.totalChapters = Math.max(
+    chapters.length,
+    Number(info?.total_chapters || 0)
+  );
+  summary.sourceType = "info-json";
+  summary.enriched = true;
+  summary.searchKey = stripVietnameseAccents(
+    `${summary.title} ${summary.author} ${summary.folder} ${summary.genre || ""}`
+  );
+  return chapters;
+}

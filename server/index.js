@@ -75,13 +75,17 @@ app.get("/api/novels", (req, res) => {
   });
 });
 
-// Novel detail + table of contents (info.json / fallback)
-app.get("/api/novels/:slug", (req, res) => {
-  const detail = bucketService.getNovelDetail(req.params.slug);
-  if (!detail) {
-    return res.status(404).json({ error: "Không tìm thấy truyện" });
+// Novel detail + table of contents (info.json fetched lazily per novel)
+app.get("/api/novels/:slug", async (req, res) => {
+  try {
+    const detail = await bucketService.getNovelDetail(req.params.slug);
+    if (!detail) {
+      return res.status(404).json({ error: "Không tìm thấy truyện" });
+    }
+    res.json(detail);
+  } catch (err) {
+    res.status(502).json({ error: `Không thể tải truyện: ${err.message}` });
   }
-  res.json(detail);
 });
 
 // Proxy & cache cover.png from HF bucket

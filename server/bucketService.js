@@ -1,16 +1,19 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  applyInfoToSummary,
   cleanChapterContent,
-  cleanDescription,
-  detectLanguage,
   encodeBucketPath,
+  isRootStoryDir,
   mapWithConcurrency,
+  MAPPING_PATH,
   normalizeBucketId,
   parseChapterFromFilename,
   parseLinkNext,
   slugify,
   stripVietnameseAccents,
+  summaryFromStoryFolder,
+  TONGKHO_GROUPS,
 } from "./utils.js";
 
 const DEFAULT_BUCKET_ID = normalizeBucketId(
@@ -22,9 +25,19 @@ const CACHE_DIR = path.resolve(process.cwd(), ".cache");
 const CATALOG_CACHE_FILE = path.join(CACHE_DIR, "catalog.json");
 const COVERS_CACHE_DIR = path.join(CACHE_DIR, "covers");
 const CHAPTERS_CACHE_DIR = path.join(CACHE_DIR, "chapters");
-const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS || 5 * 60 * 1000);
-const SYNC_CONCURRENCY = Number(process.env.SYNC_CONCURRENCY || 24);
+// Catalog discovery is one mapping.json fetch (~3MB); 30min is plenty and
+// far kinder to a 1GB box / HF rate limits than the old 5min full resync.
+const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS || 30 * 60 * 1000);
+// Only used by the fallback tree scan (mapping.json missing).
+const SYNC_CONCURRENCY = Math.max(1, Number(process.env.SYNC_CONCURRENCY || 4));
+// Background info.json enrichment; 0 disables it.
+const ENRICH_CONCURRENCY = Math.max(
+  0,
+  Number(process.env.ENRICH_CONCURRENCY ?? 2) || 0
+);
 const MEMORY_CHAPTER_LIMIT = 300;
+const CHAPTER_LIST_CACHE_LIMIT = 50; // novels whose chapter list we keep in RAM
+const ENRICH_PERSIST_EVERY = 100;
 
 function hfHeaders(extra = {}) {
   const headers = {
@@ -60,7 +73,11 @@ export class BucketService {
     this.novels = [];
     this.bySlug = new Map();
     this.byFolder = new Map();
+    // LRU of chapter lists for novels actually opened (bounded, see
+    // CHAPTER_LIST_CACHE_LIMIT) — never the whole catalog.
     this.chaptersBySlug = new Map();
+    this.detailInflight = new Map();
+    this.coverMissingSlugs = new Set();
     this.bucketMeta = null;
 
     this.syncing = false;
@@ -68,6 +85,13 @@ export class BucketService {
     this.lastSyncedAt = null;
     this.syncPromise = null;
     this.chapterMemoryCache = new Map();
+
+    this.enriching = false;
+    this.enrichStopped = false;
+    this.enrichPromise = null;
+    this.saveChain = Promise.resolve();
+    this.listMetaCache = null;
+    this.listMetaCacheAt = 0;
   }
 
   async init() {
@@ -77,21 +101,20 @@ export class BucketService {
 
     const loaded = await this.loadCatalogFromDisk();
     if (loaded) {
-      // Background refresh if stale
       const age = Date.now() - (this.lastSyncedAt ? Date.parse(this.lastSyncedAt) : 0);
       if (age > SYNC_INTERVAL_MS) {
         this.syncCatalog().catch((err) =>
           console.error("[BucketService] Background sync failed:", err.message)
         );
+      } else {
+        this.startEnrich();
       }
     } else {
-      // Kick off initial sync immediately (don't block HTTP listen, or await lightly)
       this.syncCatalog().catch((err) =>
         console.error("[BucketService] Initial sync failed:", err.message)
       );
     }
 
-    // Periodic refresh
     const timer = setInterval(() => {
       this.syncCatalog().catch((err) =>
         console.error("[BucketService] Scheduled sync failed:", err.message)
@@ -121,35 +144,48 @@ export class BucketService {
     const novels = [];
     const bySlug = new Map();
     const byFolder = new Map();
-    const chaptersBySlug = new Map();
 
     for (const item of parsed.novels || []) {
+      // Summaries only: any chapters[] from an old cache format is dropped,
+      // chapter lists are fetched lazily per novel.
       const { chapters, ...summary } = item;
-      const chapterList = Array.isArray(chapters) ? chapters : [];
+      if (summary.enriched === undefined) {
+        summary.enriched = (summary.chapterCount || 0) > 0;
+      }
+      if (!summary.searchKey) {
+        summary.searchKey = stripVietnameseAccents(
+          `${summary.title} ${summary.author} ${summary.folder} ${summary.genre || ""}`
+        );
+      }
       novels.push(summary);
       bySlug.set(summary.slug, summary);
-      if (summary.folder) {
-        byFolder.set(summary.folder, { ...summary, chapters: chapterList });
-      }
-      chaptersBySlug.set(summary.slug, chapterList);
+      if (summary.folder) byFolder.set(summary.folder, summary);
     }
 
     this.novels = novels;
     this.bySlug = bySlug;
     this.byFolder = byFolder;
-    this.chaptersBySlug = chaptersBySlug;
+    this.chaptersBySlug = new Map();
+    this.listMetaCache = null;
   }
 
-  async saveCatalogToDisk(fullRecords) {
-    const payload = {
-      bucketId: this.bucketId,
-      bucketMeta: this.bucketMeta,
-      lastSyncedAt: this.lastSyncedAt,
-      novels: fullRecords,
+  saveCatalogToDisk() {
+    // Serialize saves; strip searchKey (recomputed on load) to keep the
+    // cache file and stringify peak small.
+    const run = async () => {
+      const novels = this.novels.map(({ searchKey, ...rest }) => rest);
+      const payload = {
+        bucketId: this.bucketId,
+        bucketMeta: this.bucketMeta,
+        lastSyncedAt: this.lastSyncedAt,
+        novels,
+      };
+      const tmp = `${CATALOG_CACHE_FILE}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(payload), "utf8");
+      await fs.rename(tmp, CATALOG_CACHE_FILE);
     };
-    const tmp = `${CATALOG_CACHE_FILE}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(payload), "utf8");
-    await fs.rename(tmp, CATALOG_CACHE_FILE);
+    this.saveChain = this.saveChain.then(run, run);
+    return this.saveChain;
   }
 
   async fetchBucketMeta() {
@@ -177,109 +213,108 @@ export class BucketService {
     return all;
   }
 
-  async checkCoverExists(folder) {
-    const coverUrl = `${this.resolveBase}/${encodeBucketPath(`${folder}/cover.png`)}`;
+  // --- Discovery -----------------------------------------------------------
+  // Primary: _catalog_tongkho/mapping.json (one request, whole catalog).
+  // Root story folders not present in the mapping are merged in.
+  // Fallback (mapping unavailable): scan TongKho/<group>/<genre>/<story>
+  // plus root story folders. Either way only lightweight summaries are
+  // built — info.json is never fetched in bulk here.
+  async discoverSummaries() {
+    let summaries = null;
     try {
-      const res = await fetchWithTimeout(coverUrl, { method: "HEAD" }, 10000);
-      return res.ok;
-    } catch {
-      return false;
+      const res = await fetchWithTimeout(
+        `${this.resolveBase}/${encodeBucketPath(MAPPING_PATH)}`,
+        {},
+        60000
+      );
+      if (res.ok) {
+        const mapping = await res.json();
+        if (mapping && typeof mapping === "object" && !Array.isArray(mapping)) {
+          summaries = Object.entries(mapping)
+            .filter(([, folder]) => typeof folder === "string" && folder)
+            .map(([title, folder]) =>
+              summaryFromStoryFolder(folder, { titleHint: title })
+            );
+        }
+      } else {
+        console.warn(`[BucketService] mapping.json HTTP ${res.status}, falling back to tree scan`);
+      }
+    } catch (err) {
+      console.warn(`[BucketService] mapping.json failed (${err.message}), falling back to tree scan`);
     }
+
+    if (summaries && summaries.length > 0) {
+      const knownTitles = new Set(
+        summaries.map((s) => stripVietnameseAccents(s.title))
+      );
+      const knownFolders = new Set(summaries.map((s) => s.folder));
+      try {
+        const rootItems = await this.fetchTreePaginated("");
+        for (const item of rootItems) {
+          if (item.type !== "directory" || !isRootStoryDir(item.path)) continue;
+          if (knownFolders.has(item.path)) continue;
+          if (knownTitles.has(stripVietnameseAccents(item.path))) continue;
+          summaries.push(
+            summaryFromStoryFolder(item.path, { updatedAt: item.uploadedAt })
+          );
+        }
+      } catch {
+        // Root merge is best-effort; the mapping alone is a full catalog.
+      }
+      return summaries;
+    }
+
+    return this.scanTreeSummaries();
   }
 
-  async fetchNovelRecord(dirEntry) {
-    const folder = dirEntry.path;
-    const infoUrl = `${this.resolveBase}/${encodeBucketPath(`${folder}/info.json`)}`;
-
-    let info = null;
-    try {
-      const res = await fetchWithTimeout(infoUrl, {}, 15000);
-      if (res.ok) {
-        info = await res.json();
+  async scanTreeSummaries() {
+    const summaries = [];
+    const rootItems = await this.fetchTreePaginated("");
+    for (const item of rootItems) {
+      if (item.type === "directory" && isRootStoryDir(item.path)) {
+        summaries.push(
+          summaryFromStoryFolder(item.path, { updatedAt: item.uploadedAt })
+        );
       }
-    } catch {
-      // Fallback to tree listing below
     }
 
-    let rawTitle = folder;
-    let author = "Chưa rõ tác giả";
-    let status = "";
-    let rawDescription = "";
-    let chapters = [];
-    let hasCover = false;
-    let sourceType = "info-json";
-
-    if (info && typeof info === "object") {
-      rawTitle = (info.title || folder).trim();
-      author = (info.author || "Chưa rõ tác giả").trim();
-      status = (info.status || "").trim();
-      rawDescription = info.description || "";
-      chapters = Array.isArray(info.chapters)
-        ? info.chapters.map((ch, i) => ({
-            index: Number(ch.index ?? i + 1),
-            title: (ch.title || ch.file || `Chương ${i + 1}`).trim(),
-            file: ch.file,
-          }))
-        : [];
-
-      if (typeof info.cover === "string") {
-        hasCover = info.cover.trim().length > 0;
-      } else {
-        hasCover = await this.checkCoverExists(folder);
+    for (const group of TONGKHO_GROUPS) {
+      let genreDirs = [];
+      try {
+        genreDirs = (await this.fetchTreePaginated(`TongKho/${group}`)).filter(
+          (i) => i.type === "directory"
+        );
+      } catch (err) {
+        console.warn(`[BucketService] scan TongKho/${group} failed: ${err.message}`);
+        continue;
       }
-    } else {
-      sourceType = "tree-fallback";
-      const items = await this.fetchTreePaginated(folder);
-      hasCover = items.some(
-        (x) => x.type === "file" && x.path.toLowerCase().endsWith("/cover.png")
-      );
-      const txtFiles = items.filter(
-        (x) => x.type === "file" && x.path.toLowerCase().endsWith(".txt")
-      );
-      chapters = txtFiles
-        .map((x, idx) => {
-          const filename = x.path.split("/").pop();
-          return parseChapterFromFilename(filename, idx + 1);
-        })
-        .sort((a, b) => a.index - b.index || a.file.localeCompare(b.file));
+      await mapWithConcurrency(genreDirs, SYNC_CONCURRENCY, async (genreDir) => {
+        try {
+          const storyDirs = (await this.fetchTreePaginated(genreDir.path)).filter(
+            (i) => i.type === "directory"
+          );
+          for (const dir of storyDirs) {
+            summaries.push(
+              summaryFromStoryFolder(dir.path, { updatedAt: dir.uploadedAt })
+            );
+          }
+        } catch (err) {
+          console.warn(`[BucketService] scan ${genreDir.path} failed: ${err.message}`);
+        }
+      });
     }
-
-    // Ensure chapters are sorted by index
-    chapters.sort((a, b) => a.index - b.index);
-
-    const { description, tags } = cleanDescription(rawDescription);
-    const language = detectLanguage(chapters, description);
-    const totalChapters = Math.max(
-      chapters.length,
-      Number(info?.total_chapters || 0)
-    );
-
-    return {
-      folder,
-      title: rawTitle,
-      author,
-      status: status || (chapters.length > 0 ? "Đang cập nhật" : "Chưa rõ"),
-      description,
-      tags,
-      language,
-      hasCover,
-      coverFile: info?.cover || (hasCover ? "cover.png" : ""),
-      totalChapters,
-      chapterCount: chapters.length,
-      updatedAt: dirEntry.uploadedAt || null,
-      sourceType,
-      searchKey: stripVietnameseAccents(`${rawTitle} ${author} ${folder}`),
-      chapters,
-    };
+    return summaries;
   }
 
   buildCanonicalRecords(rawRecords) {
-    const validRecords = rawRecords.filter(Boolean).map((rec) => ({ ...rec }));
-    // Deterministic ordering before assigning unique slugs
+    const validRecords = rawRecords.filter(Boolean);
+    // Deterministic order: translated first, then title. Mapping summaries
+    // have no updatedAt, so date order is meaningless for most of the catalog.
+    const groupRank = { DaDich: 0, DangDich: 1, ChuaDich: 2 };
     validRecords.sort((a, b) => {
-      const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
-      const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
-      if (tB !== tA) return tB - tA;
+      const rA = groupRank[a.translationStatus] ?? 3;
+      const rB = groupRank[b.translationStatus] ?? 3;
+      if (rA !== rB) return rA - rB;
       return a.title.localeCompare(b.title, "vi");
     });
 
@@ -306,99 +341,54 @@ export class BucketService {
       const started = Date.now();
       console.log(`[BucketService] Syncing catalog from ${this.bucketId}...`);
       try {
-        const [bucketMeta, rootItems] = await Promise.all([
+        const [bucketMeta, discovered] = await Promise.all([
           this.fetchBucketMeta().catch(() => null),
-          this.fetchTreePaginated(""),
+          this.discoverSummaries(),
         ]);
-
         this.bucketMeta = bucketMeta;
 
-        const storyDirs = rootItems
-          .filter(
-            (item) =>
-              item.type === "directory" &&
-              !item.path.startsWith("_") &&
-              !item.path.startsWith(".")
-          )
-          .sort((a, b) => {
-            const tA = a.uploadedAt ? Date.parse(a.uploadedAt) : 0;
-            const tB = b.uploadedAt ? Date.parse(b.uploadedAt) : 0;
-            return tB - tA;
-          });
-
-        const existingByFolder = new Map(this.byFolder);
-        const collected = [];
-        const publishMilestones = new Set([60, 250, 750, 1800, 3200]);
-        let fetchedCount = 0;
-
-        const records = await mapWithConcurrency(
-          storyDirs,
-          SYNC_CONCURRENCY,
-          async (dir) => {
-            const cached = existingByFolder.get(dir.path);
-            if (
-              cached &&
-              cached.updatedAt &&
-              dir.uploadedAt &&
-              cached.updatedAt === dir.uploadedAt &&
-              cached.chapterCount > 0
-            ) {
-              collected.push(cached);
-              return cached;
-            }
-
-            try {
-              const rec = await this.fetchNovelRecord(dir);
-              fetchedCount++;
-              collected.push(rec);
-
-              // Progressively publish during large cold sync so UI loads in seconds
-              if (
-                existingByFolder.size === 0 &&
-                publishMilestones.has(collected.length)
-              ) {
-                const snapshot = this.buildCanonicalRecords(collected);
-                this.lastSyncedAt = new Date().toISOString();
-                this.applyCatalogData({
-                  bucketMeta: this.bucketMeta,
-                  lastSyncedAt: this.lastSyncedAt,
-                  novels: snapshot,
-                });
-                if (collected.length >= 250) {
-                  this.saveCatalogToDisk(snapshot).catch(() => {});
-                }
-              }
-
-              return rec;
-            } catch (err) {
-              console.warn(
-                `[BucketService] Failed to index "${dir.path}":`,
-                err.message
-              );
-              return null;
-            }
+        // Carry enriched fields over from the previous catalog (by folder,
+        // then by title for folders that moved into TongKho).
+        const prevByFolder = new Map(this.byFolder);
+        const prevByTitle = new Map();
+        for (const prev of this.novels) {
+          if (prev.enriched) {
+            prevByTitle.set(stripVietnameseAccents(prev.title), prev);
           }
-        );
+        }
+        for (const summary of discovered) {
+          const prev =
+            prevByFolder.get(summary.folder) ||
+            prevByTitle.get(stripVietnameseAccents(summary.title));
+          if (prev && prev.enriched) {
+            const { folder, genre, translationStatus, slug, ...enrichedFields } = prev;
+            Object.assign(summary, enrichedFields, {
+              folder: summary.folder,
+              genre: summary.genre,
+              translationStatus: summary.translationStatus,
+            });
+            summary.searchKey = stripVietnameseAccents(
+              `${summary.title} ${summary.author} ${summary.folder} ${summary.genre || ""}`
+            );
+          }
+        }
 
-        const validRecords = this.buildCanonicalRecords(records);
-
-        this.bucketMeta = bucketMeta;
+        const validRecords = this.buildCanonicalRecords(discovered);
         this.lastSyncedAt = new Date().toISOString();
         this.applyCatalogData({
           bucketMeta: this.bucketMeta,
           lastSyncedAt: this.lastSyncedAt,
           novels: validRecords,
         });
-
-        await this.saveCatalogToDisk(validRecords);
+        await this.saveCatalogToDisk();
+        const enrichedCount = validRecords.filter((n) => n.enriched).length;
         console.log(
-          `[BucketService] Synced ${validRecords.length} novels (${fetchedCount} fetched) in ${
-            Date.now() - started
-          }ms`
+          `[BucketService] Synced ${validRecords.length} novels (${enrichedCount} enriched) in ${Date.now() - started}ms`
         );
+        this.startEnrich();
         return {
           novelCount: validRecords.length,
-          fetchedCount,
+          enrichedCount,
           durationMs: Date.now() - started,
         };
       } catch (err) {
@@ -413,6 +403,146 @@ export class BucketService {
     return this.syncPromise;
   }
 
+  // --- Background enrichment ----------------------------------------------
+  // Fetches info.json gradually (default concurrency 2) to fill author /
+  // status / chapterCount / description into summaries. Chapter lists are
+  // parsed only to count them and immediately discarded. Stops outright on
+  // HTTP 429; enriched summaries persist so restarts don't redo the work.
+  startEnrich() {
+    if (ENRICH_CONCURRENCY === 0 || this.enrichPromise || this.enrichStopped) {
+      return;
+    }
+    const queue = this.novels.filter((n) => !n.enriched);
+    if (queue.length === 0) return;
+    this.enriching = true;
+    console.log(
+      `[BucketService] Enriching ${queue.length} novels (concurrency ${ENRICH_CONCURRENCY})...`
+    );
+
+    let cursor = 0;
+    let doneSincePersist = 0;
+    const worker = async () => {
+      while (!this.enrichStopped) {
+        const summary = queue[cursor++];
+        if (!summary) break;
+        // The catalog may have been re-synced under us; only enrich the
+        // object that is still live.
+        if (this.bySlug.get(summary.slug) !== summary) continue;
+        try {
+          const outcome = await this.fetchInfoInto(summary);
+          if (outcome === "rate-limited") {
+            this.enrichStopped = true;
+            console.warn("[BucketService] Enrich stopped: HF returned 429");
+            break;
+          }
+        } catch {
+          // Transient failure: leave unenriched for a later run.
+          continue;
+        }
+        if (++doneSincePersist >= ENRICH_PERSIST_EVERY) {
+          doneSincePersist = 0;
+          this.listMetaCache = null;
+          this.saveCatalogToDisk().catch(() => {});
+        }
+      }
+    };
+
+    this.enrichPromise = Promise.all(
+      Array.from({ length: ENRICH_CONCURRENCY }, () => worker())
+    )
+      .then(async () => {
+        this.listMetaCache = null;
+        await this.saveCatalogToDisk().catch(() => {});
+        const enrichedCount = this.novels.filter((n) => n.enriched).length;
+        console.log(
+          `[BucketService] Enrich pass finished: ${enrichedCount}/${this.novels.length} enriched`
+        );
+      })
+      .finally(() => {
+        this.enriching = false;
+        this.enrichPromise = null;
+      });
+  }
+
+  // Fetch one info.json into a summary. Returns "ok" | "missing" |
+  // "rate-limited". Throws on transient network errors.
+  async fetchInfoInto(summary) {
+    const infoUrl = `${this.resolveBase}/${encodeBucketPath(`${summary.folder}/info.json`)}`;
+    const res = await fetchWithTimeout(infoUrl, {}, 20000);
+    if (res.status === 429) return "rate-limited";
+    if (!res.ok) {
+      if (res.status === 404) {
+        // No info.json: mark enriched so enrich doesn't retry forever;
+        // detail view can still tree-fallback for chapters.
+        summary.enriched = true;
+        return "missing";
+      }
+      throw new Error(`info.json HTTP ${res.status}`);
+    }
+    const info = await res.json();
+    applyInfoToSummary(summary, info); // chapters discarded by caller here
+    return "ok";
+  }
+
+  // --- Lazy detail ---------------------------------------------------------
+  async ensureChapters(summary) {
+    const cached = this.chaptersBySlug.get(summary.slug);
+    if (cached) {
+      this.chaptersBySlug.delete(summary.slug);
+      this.chaptersBySlug.set(summary.slug, cached);
+      return cached;
+    }
+    if (this.detailInflight.has(summary.slug)) {
+      return this.detailInflight.get(summary.slug);
+    }
+
+    const promise = (async () => {
+      let chapters = [];
+      const infoUrl = `${this.resolveBase}/${encodeBucketPath(`${summary.folder}/info.json`)}`;
+      const res = await fetchWithTimeout(infoUrl, {}, 25000);
+      if (res.status === 429) {
+        throw new Error("HF bucket rate limited (429), thử lại sau");
+      }
+      if (res.ok) {
+        const info = await res.json();
+        chapters = applyInfoToSummary(summary, info);
+        this.listMetaCache = null;
+      } else {
+        // Tree fallback: derive chapters from .txt files in the folder.
+        const items = await this.fetchTreePaginated(summary.folder);
+        summary.hasCover = items.some(
+          (x) => x.type === "file" && x.path.toLowerCase().endsWith("/cover.png")
+        );
+        summary.coverFile = summary.hasCover ? "cover.png" : "";
+        chapters = items
+          .filter((x) => x.type === "file" && x.path.toLowerCase().endsWith(".txt"))
+          .map((x, idx) =>
+            parseChapterFromFilename(x.path.split("/").pop(), idx + 1)
+          )
+          .sort((a, b) => a.index - b.index || a.file.localeCompare(b.file));
+        summary.chapterCount = chapters.length;
+        summary.totalChapters = Math.max(summary.totalChapters, chapters.length);
+        summary.enriched = true;
+      }
+
+      if (chapters.length > 0) {
+        if (this.chaptersBySlug.size >= CHAPTER_LIST_CACHE_LIMIT) {
+          const oldest = this.chaptersBySlug.keys().next().value;
+          this.chaptersBySlug.delete(oldest);
+        }
+        this.chaptersBySlug.set(summary.slug, chapters);
+      }
+      return chapters;
+    })();
+
+    this.detailInflight.set(summary.slug, promise);
+    try {
+      return await promise;
+    } finally {
+      this.detailInflight.delete(summary.slug);
+    }
+  }
+
   getStatus() {
     const withCover = this.novels.filter((n) => n.hasCover).length;
     const totalChapters = this.novels.reduce(
@@ -425,6 +555,8 @@ export class BucketService {
       novelCount: this.novels.length,
       withCoverCount: withCover,
       totalChapters,
+      enrichedCount: this.novels.filter((n) => n.enriched).length,
+      enriching: this.enriching,
       totalBucketFiles: this.bucketMeta?.totalFiles || null,
       bucketSize: this.bucketMeta?.size || null,
       bucketUpdatedAt: this.bucketMeta?.updatedAt || null,
@@ -432,6 +564,47 @@ export class BucketService {
       syncing: this.syncing,
       syncError: this.syncError,
     };
+  }
+
+  listMeta() {
+    const now = Date.now();
+    if (this.listMetaCache && now - this.listMetaCacheAt < 30000) {
+      return this.listMetaCache;
+    }
+    const tagCounts = new Map();
+    const statusCounts = {};
+    let vi = 0;
+    let zh = 0;
+    for (const n of this.novels) {
+      statusCounts[n.status] = (statusCounts[n.status] || 0) + 1;
+      if (n.language === "zh") zh++;
+      else vi++;
+      for (const t of n.tags || []) {
+        tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+      }
+    }
+    const topTags = Array.from(tagCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 24)
+      .map(([name, count]) => ({ name, count }));
+    const featured = this.novels
+      .filter((n) => n.hasCover && n.description && n.description.length > 60)
+      .sort((a, b) => b.chapterCount - a.chapterCount)
+      .slice(0, 6);
+    const rankings = [...this.novels]
+      .sort((a, b) => b.chapterCount - a.chapterCount)
+      .slice(0, 10);
+    this.listMetaCache = {
+      featured,
+      rankings,
+      facets: {
+        statuses: statusCounts,
+        tags: topTags,
+        languages: { vi, zh },
+      },
+    };
+    this.listMetaCacheAt = now;
+    return this.listMetaCache;
   }
 
   listNovels({
@@ -480,11 +653,17 @@ export class BucketService {
       case "updated":
       default:
         sorted.sort((a, b) => {
-          if (a.hasCover !== b.hasCover) return a.hasCover ? -1 : 1;
           const tA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
           const tB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
           if (tB !== tA) return tB - tA;
-          return b.chapterCount - a.chapterCount;
+          if (b.chapterCount !== a.chapterCount) {
+            return b.chapterCount - a.chapterCount;
+          }
+          const groupRank = { DaDich: 0, DangDich: 1, ChuaDich: 2 };
+          const rA = groupRank[a.translationStatus] ?? 3;
+          const rB = groupRank[b.translationStatus] ?? 3;
+          if (rA !== rB) return rA - rB;
+          return a.title.localeCompare(b.title, "vi");
         });
         break;
     }
@@ -495,31 +674,7 @@ export class BucketService {
     const safePage = Math.min(Math.max(Number(page) || 1, 1), totalPages);
     const start = (safePage - 1) * safeLimit;
     const items = sorted.slice(start, start + safeLimit);
-
-    // Aggregate top tags & counts
-    const tagCounts = new Map();
-    const statusCounts = {};
-    for (const n of this.novels) {
-      statusCounts[n.status] = (statusCounts[n.status] || 0) + 1;
-      for (const t of n.tags || []) {
-        tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-      }
-    }
-    const topTags = Array.from(tagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 24)
-      .map(([name, count]) => ({ name, count }));
-
-    // Curated spotlight novels (have real cover + description)
-    const featured = this.novels
-      .filter((n) => n.hasCover && n.description && n.description.length > 60)
-      .sort((a, b) => b.chapterCount - a.chapterCount)
-      .slice(0, 6);
-
-    // Top novels by chapter count for "Bảng xếp hạng"
-    const rankings = [...this.novels]
-      .sort((a, b) => b.chapterCount - a.chapterCount)
-      .slice(0, 10);
+    const { featured, rankings, facets } = this.listMeta();
 
     return {
       items,
@@ -531,21 +686,14 @@ export class BucketService {
         total,
         totalPages,
       },
-      facets: {
-        statuses: statusCounts,
-        tags: topTags,
-        languages: {
-          vi: this.novels.filter((n) => n.language === "vi").length,
-          zh: this.novels.filter((n) => n.language === "zh").length,
-        },
-      },
+      facets,
     };
   }
 
-  getNovelDetail(slug) {
+  async getNovelDetail(slug) {
     const summary = this.bySlug.get(slug);
     if (!summary) return null;
-    const chapters = this.chaptersBySlug.get(slug) || [];
+    const chapters = await this.ensureChapters(summary);
     return {
       ...summary,
       hfUrl: `https://huggingface.co/buckets/${this.bucketId}/tree/${encodeBucketPath(
@@ -558,6 +706,7 @@ export class BucketService {
   async getCoverBuffer(slug) {
     const summary = this.bySlug.get(slug);
     if (!summary) return null;
+    if (this.coverMissingSlugs.has(slug)) return null;
 
     const cachePath = path.join(COVERS_CACHE_DIR, `${slug}.png`);
     try {
@@ -573,8 +722,9 @@ export class BucketService {
     )}`;
     const res = await fetchWithTimeout(coverUrl, {}, 20000);
     if (!res.ok) {
-      if (res.status === 404 && summary.hasCover) {
+      if (res.status === 404) {
         summary.hasCover = false;
+        this.coverMissingSlugs.add(slug);
       }
       return null;
     }
@@ -591,13 +741,12 @@ export class BucketService {
   async getChapterContent(slug, indexInput) {
     const summary = this.bySlug.get(slug);
     if (!summary) return null;
-    const chapters = this.chaptersBySlug.get(slug) || [];
+    const chapters = await this.ensureChapters(summary);
     if (chapters.length === 0) return { error: "NOVEL_EMPTY" };
 
     const targetIndex = Number(indexInput);
     let pos = chapters.findIndex((c) => c.index === targetIndex);
     if (pos === -1) {
-      // Fallback: treat 1-based position if index wasn't found
       if (targetIndex >= 1 && targetIndex <= chapters.length) {
         pos = targetIndex - 1;
       } else {
@@ -630,14 +779,12 @@ export class BucketService {
         await fs.writeFile(diskPath, text, "utf8").catch(() => {});
       }
 
-      // Maintain bounded LRU memory cache
       if (this.chapterMemoryCache.size >= MEMORY_CHAPTER_LIMIT) {
         const oldest = this.chapterMemoryCache.keys().next().value;
         this.chapterMemoryCache.delete(oldest);
       }
       this.chapterMemoryCache.set(cacheKey, text);
     } else {
-      // Refresh LRU order
       this.chapterMemoryCache.delete(cacheKey);
       this.chapterMemoryCache.set(cacheKey, text);
     }
